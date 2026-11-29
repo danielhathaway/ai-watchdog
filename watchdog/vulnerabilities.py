@@ -514,23 +514,41 @@ def check_feed_health(database, expected, now):
             store.property_set(db, "vulnerability_feed_health", state)
 
 
-def summary(db, now=None):
+def _runtime_applies(runtime, report_at, now):
+    return report_at is not None and runtime.get("report_at") == report_at and userspace.fresh(runtime, now)
+
+
+def read_report(db, now=None, *, include_details=False):
+    """Return (report or None, summary). Production callers hold a read transaction."""
+    now = time.time() if now is None else now
     saved = store.property_get(db, "vulnerability_summary", {"status": "not-checked"})
     sources = saved.get("sources", {})
     health = store.property_get(db, "vulnerability_feed_health", {})
-    now = time.time() if now is None else now
     runtime = store.property_get(db, userspace.SUMMARY_PROPERTY, {})
+    current = _runtime_applies(runtime, saved.get("report_at"), now)
     if runtime:
-        current = userspace.fresh(runtime, now) and runtime["report_at"] == saved.get("report_at")
         if current:
             saved = runtime["vulnerabilities"]
         saved = {**saved, "userspace": {"status": "recorded" if current else "awaiting-recheck",
                                         "at": runtime["at"], **runtime["coverage"]}}
+    report = None
+    if include_details:
+        report = store.property_get(db, "vulnerabilities", {})
+        if current:
+            evidence = store.property_get(db, userspace.PROPERTY, {})
+            if _runtime_applies(evidence, report.get("started_at"), now):
+                report = userspace.overlay(report, evidence)
     since = {name: source.get("attempted_at", source.get("checked_at", now))
              for name, source in sources.items() if name == "kev" or name.startswith("Ubuntu:")}
     since.update(health.get("since", {}))
-    return {**saved, "sources": feed_status(sources, since, now),
-            "previous_boot": bool(saved.get("kernel_check") and saved["kernel_check"]["boot_id"] != BOOT_ID)}
+    coverage = {**saved, "sources": feed_status(sources, since, now),
+                "previous_boot": bool(saved.get("kernel_check") and saved["kernel_check"]["boot_id"] != BOOT_ID)}
+    return report, coverage
+
+
+def summary(db, now=None):
+    _, coverage = read_report(db, now)
+    return coverage
 
 
 def apt_candidates(packages):

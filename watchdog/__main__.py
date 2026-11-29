@@ -205,15 +205,11 @@ def main():
                 print(json.dumps(userspace.check(database, host=args.host_snapshot), indent=2))
                 return
             with store.connect(database) as db:
-                report = store.property_get(db, "vulnerabilities", {})
+                db.execute("BEGIN")
+                report, coverage = vulnerabilities.read_report(db, include_details=True)
                 result = {key: value for key, value in report.items() if key not in {"findings", "kev_ids"}}
-                coverage = vulnerabilities.summary(db)
                 if "userspace" in coverage:
                     result["userspace"] = coverage["userspace"]
-                if result.get("userspace", {}).get("status") == "recorded":
-                    saved = store.property_get(db, userspace.PROPERTY, {})
-                    if saved.get("report_at") == report.get("started_at") and userspace.fresh(saved, time.time()):
-                        report = userspace.overlay(report, saved)
                 result["sources"] = coverage["sources"]
                 result["previous_boot"] = coverage["previous_boot"]
                 result["status"] = "recorded" if report else "not-checked"
