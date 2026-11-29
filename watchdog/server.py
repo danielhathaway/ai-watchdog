@@ -104,6 +104,7 @@ class Console(socketserver.ThreadingMixIn, HTTPServer):
             with self.monitor.lock:
                 result = self.monitor.scan(active=True)
             with store.connect(self.monitor.database) as db:
+                db.execute("BEGIN")
                 result["recent_findings"] = {
                     row[0]: row[1] for row in db.execute(
                         "SELECT kind,count(*) FROM events WHERE at>=? GROUP BY kind", (now - 3600,)
@@ -203,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
                 data["schedule"] = schedule.read(db)
                 data["email"] = notifications.status(db)
                 data["backup_health"] = store.property_get(db, "backup_health", {})
-                data["vulnerabilities"] = vulnerabilities.summary(db)
+                data["vulnerabilities"] = vulnerabilities.summary(db, now)
                 data["system_checks"] = system_checks.read(db, monitor.settings)
                 reviews.annotate(db, data["events"], data["system_checks"].get("antivirus"))
             if monitor.antivirus:
