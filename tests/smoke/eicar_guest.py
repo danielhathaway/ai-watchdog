@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -559,6 +560,7 @@ if __name__ == "__main__":
         print(f"WATCHDOG_EICAR_PRECHECK {release['PRETTY_NAME']} has no ClamAV")
         Guest(int(sys.argv[1]), sys.argv[2]).exercise()
     except Exception:
+        traceback.print_exc(file=sys.stdout)
         print("WATCHDOG_EICAR_GUEST_FAIL", flush=True)
-        raise
+        sys.exit(1)
     print("WATCHDOG_EICAR_GUEST_PASS", flush=True)

@@ -77,7 +77,10 @@ jobs:
       - name: Install VM tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso ubuntu-keyring age rclone
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils ovmf xorriso ubuntu-keyring age rclone
+          if [[ -c /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          fi
 
       - name: Download and verify the Ubuntu cloud image
         working-directory: ${{ runner.temp }}
