@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from watchdog.system_checks import antivirus
+from watchdog.antivirus import scan
 
 
 def command(endpoint, text):
@@ -76,11 +76,11 @@ def benchmark(binary, paths, trials):
                 startup = ready(endpoint, process, log)
                 for _ in range(trials):
                     started = time.monotonic()
-                    scan = antivirus(roots)
-                    if scan["status"] != "pass" or scan["files_scanned"] != paths * 24:
-                        raise RuntimeError(scan)
+                    report = scan(roots)
+                    if report["status"] != "pass" or report["files_scanned"] != paths * 24:
+                        raise RuntimeError(report)
                     print(f"clamscan trial: {time.monotonic() - started:.2f} s over {paths} paths", flush=True)
-                    durations = [row["duration_seconds"] for row in scan["coverage"]]
+                    durations = [row["duration_seconds"] for row in report["coverage"]]
                     warm = []
                     for root in roots:
                         started = time.monotonic()

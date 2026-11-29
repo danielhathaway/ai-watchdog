@@ -5,8 +5,9 @@ import threading
 import time
 
 from . import analysis, sensors, ssh_activity, store, system_checks
-from .network_window import NetworkSampler
+from .antivirus import AntivirusWorker
 from .common import BASELINE, BOOT_ID, CONFIG, RESPONSE_RUNTIME, blockable, uptime, write_json
+from .network_window import NetworkSampler
 
 SENSOR_ERRORS = (OSError, ValueError, KeyError, subprocess.SubprocessError)
 
@@ -27,7 +28,7 @@ class Monitor:
         self.lock = threading.Lock()
         self.ready = threading.Event()
         self.stop = threading.Event()
-        self.antivirus = system_checks.AntivirusWorker(self) if not demo and settings.get("antivirus_paths") else None
+        self.antivirus = AntivirusWorker(self) if not demo and settings.get("antivirus_paths") else None
         self.blocks = {}
         self.isolation_request = False
         store.initialize(database)

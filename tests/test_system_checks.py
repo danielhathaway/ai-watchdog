@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from deploy.udp.multicast_collector import parse_output
-from watchdog import clamd_backend, store, system_checks as checks
+from watchdog import antivirus, clamd_backend, store, system_checks as checks
 from watchdog.common import BOOT_ID, configuration, write_json
 
 
@@ -41,30 +41,30 @@ class SystemChecksTests(unittest.TestCase):
             with self.subTest(code=code, status=status):
                 findings = f"{target}/sample: test-signature FOUND\n" if code == 1 else ""
                 report = findings + "----------- SCAN SUMMARY -----------\n" + output
-                with patch.object(checks.subprocess, "run", side_effect=scan_output(code, report)):
-                    row = checks.antivirus([str(target)])
+                with patch.object(antivirus.subprocess, "run", side_effect=scan_output(code, report)):
+                    row = antivirus.scan([str(target)])
                 self.assertEqual(status, row["status"])
                 self.assertIn(detail, row["detail"])
                 self.assertEqual(int("Total errors:" in output), row["scan_errors"])
 
         for failure, detail in ((FileNotFoundError(), "not found"), (subprocess.TimeoutExpired("clamscan", 900), "exceeded")):
-            with patch.object(checks.subprocess, "run", side_effect=failure):
-                row = checks.antivirus([str(target)])
+            with patch.object(antivirus.subprocess, "run", side_effect=failure):
+                row = antivirus.scan([str(target)])
             self.assertEqual("warn", row["status"])
             self.assertIn(detail, row["detail"])
 
     def test_antivirus_readiness_reads_the_daily_signature_timestamp(self):
         published = 1795588019
         output = "ClamAV 1.5.4/28194/Wed Nov 25 06:26:59 2026\n"
-        with patch.object(checks.subprocess, "run", return_value=SimpleNamespace(stdout=output)) as run:
+        with patch.object(antivirus.subprocess, "run", return_value=SimpleNamespace(stdout=output)) as run:
             self.assertEqual({"state": "ready", "engine": "ClamAV 1.5.4", "signatures_at": published,
-                              "signature_version": "28194"}, checks.antivirus_readiness(published + 3600))
+                              "signature_version": "28194"}, antivirus.readiness(published + 3600))
             self.assertEqual("UTC", run.call_args.kwargs["env"]["TZ"])
-            self.assertEqual("stale-signatures", checks.antivirus_readiness(published + 8 * 86400)["state"])
-        with patch.object(checks.subprocess, "run", return_value=SimpleNamespace(stdout="ClamAV 1.5.4\n")):
-            self.assertEqual("missing-signatures", checks.antivirus_readiness(published)["state"])
-        with patch.object(checks.subprocess, "run", side_effect=FileNotFoundError):
-            self.assertEqual("missing-scanner", checks.antivirus_readiness(published)["state"])
+            self.assertEqual("stale-signatures", antivirus.readiness(published + 8 * 86400)["state"])
+        with patch.object(antivirus.subprocess, "run", return_value=SimpleNamespace(stdout="ClamAV 1.5.4\n")):
+            self.assertEqual("missing-signatures", antivirus.readiness(published)["state"])
+        with patch.object(antivirus.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual("missing-scanner", antivirus.readiness(published)["state"])
 
     def test_antivirus_coverage_distinguishes_limits_access_and_malware(self):
         marker = "\n----------- SCAN SUMMARY -----------\n"
@@ -86,30 +86,31 @@ class SystemChecksTests(unittest.TestCase):
             options["stdout"].write((findings + marker + summary).encode())
             return subprocess.CompletedProcess(arguments, code)
 
-        with patch.object(checks.subprocess, "run", side_effect=run):
-            report = checks.antivirus(["/clean", "/denied", "/limited", "/old-limit"])
+        with patch.object(antivirus.subprocess, "run", side_effect=run):
+            report = antivirus.scan(["/clean", "/denied", "/limited", "/old-limit"])
             self.assertEqual("warn", report["status"])
             coverage = {row["path"]: row for row in report["coverage"]}
             self.assertEqual(2, coverage["/clean"]["files_scanned"])
             self.assertEqual(1, coverage["/denied"]["access_errors"])
             self.assertEqual(2, report["limit_hits"])
             self.assertEqual("warn", coverage["/old-limit"]["status"])
-            detected = checks.antivirus(["/mixed", "/denied"])
+            detected = antivirus.scan(["/mixed", "/denied"])
             self.assertEqual("fail", detected["status"])
             self.assertIn("Eicar-Test-Signature FOUND", detected["detail"])
             self.assertNotIn(limit, detected["detail"])
             self.assertEqual(1, detected["limit_hits"])
-            self.assertEqual("warn", checks.antivirus(["/found-text"])["status"])
+            self.assertEqual("warn", antivirus.scan(["/found-text"])["status"])
 
     def test_antivirus_uses_one_scan_timeout_for_all_paths(self):
-        with patch.object(checks.time, "monotonic", side_effect=[0, 0, checks.ANTIVIRUS_TIMEOUT, checks.ANTIVIRUS_TIMEOUT]), \
-             patch.object(checks.subprocess, "run", side_effect=subprocess.TimeoutExpired("clamscan", 900)) as scanner:
-            report = checks.antivirus(["/first", "/remaining"])
+        timeout = antivirus.ANTIVIRUS_TIMEOUT
+        with patch.object(antivirus.time, "monotonic", side_effect=[0, 0, timeout, timeout]), \
+             patch.object(antivirus.subprocess, "run", side_effect=subprocess.TimeoutExpired("clamscan", 900)) as scanner:
+            report = antivirus.scan(["/first", "/remaining"])
         scanner.assert_called_once()
         self.assertEqual("warn", report["status"])
         self.assertEqual(["/first", "/remaining"], [row["path"] for row in report["coverage"]])
         self.assertIn("before this path was scanned", report["coverage"][1]["detail"])
-        self.assertEqual(checks.ANTIVIRUS_TIMEOUT, report["coverage"][0]["duration_seconds"])
+        self.assertEqual(timeout, report["coverage"][0]["duration_seconds"])
         self.assertIsNone(report["coverage"][1]["duration_seconds"])
 
     def test_clamd_scan_uses_open_files_and_skips_symlinks(self):
@@ -137,10 +138,10 @@ class SystemChecksTests(unittest.TestCase):
     def test_clamd_rejects_unverified_signatures_and_falls_back(self):
         daemon = clamd_backend.ClamD()
         with patch.object(clamd_backend.subprocess, "Popen") as start, \
-             patch.object(checks, "antivirus_readiness", return_value={"state": "stale-signatures"}), \
-             patch.object(checks, "antivirus_path", return_value={"status": "warn", "files_scanned": 0,
+             patch.object(antivirus, "readiness", return_value={"state": "stale-signatures"}), \
+             patch.object(antivirus, "scan_path", return_value={"status": "warn", "files_scanned": 0,
                           "scan_errors": 0, "access_errors": 0, "limit_hits": 0, "detail": "Stale signatures"}):
-            row, = checks.antivirus(["/downloads"], daemon=daemon)["coverage"]
+            row, = antivirus.scan(["/downloads"], daemon=daemon)["coverage"]
         start.assert_not_called()
         self.assertEqual("clamscan", row["backend"])
         self.assertIn("signatures", row["fallback"])
@@ -150,9 +151,9 @@ class SystemChecksTests(unittest.TestCase):
         daemon.scan_path.side_effect = clamd_backend.ClamDError("socket failed")
         clean = {"status": "pass", "files_scanned": 1, "scan_errors": 0,
                  "access_errors": 0, "limit_hits": 0, "detail": "Clean"}
-        with patch.object(checks, "antivirus_path", return_value=clean) as standalone, \
-             patch.object(checks, "antivirus_readiness", return_value={"state": "ready"}):
-            report = checks.antivirus(["/first", "/next"], daemon=daemon)
+        with patch.object(antivirus, "scan_path", return_value=clean) as standalone, \
+             patch.object(antivirus, "readiness", return_value={"state": "ready"}):
+            report = antivirus.scan(["/first", "/next"], daemon=daemon)
         self.assertEqual("pass", report["status"])
         self.assertEqual(1, daemon.scan_path.call_count)
         self.assertEqual(2, standalone.call_count)
@@ -168,9 +169,9 @@ class SystemChecksTests(unittest.TestCase):
                       "access_errors": 0, "limit_hits": 0, "detail": "Timed out"}
         with patch.object(daemon, "prepare"), patch.object(daemon, "query", side_effect=[
                 "fd: Eicar-Test-Signature FOUND", clamd_backend.ClamDError("socket failed")]), \
-             patch.object(checks, "antivirus_readiness", return_value={"state": "ready"}), \
-             patch.object(checks, "antivirus_path", return_value=incomplete) as standalone:
-            report = checks.antivirus([str(root)], daemon=daemon)
+             patch.object(antivirus, "readiness", return_value={"state": "ready"}), \
+             patch.object(antivirus, "scan_path", return_value=incomplete) as standalone:
+            report = antivirus.scan([str(root)], daemon=daemon)
         row, = report["coverage"]
         standalone.assert_called_once()
         self.assertEqual(("fail", 1, "clamd", "socket failed"),
@@ -204,19 +205,20 @@ class SystemChecksTests(unittest.TestCase):
         settings = configuration(config)
         detection = checks.result("clamav", "ClamAV malware scan", "fail", "test-signature FOUND")
         clean = checks.result("clamav", "ClamAV malware scan", "pass", "No malware reported.")
-        worker = checks.AntivirusWorker(SimpleNamespace(database=self.database, settings=settings))
-        with patch.object(checks, "antivirus", return_value=detection) as scanner, \
-             patch.object(checks.time, "time", return_value=100):
+        worker = antivirus.AntivirusWorker(SimpleNamespace(database=self.database, settings=settings))
+        with patch.object(antivirus, "scan", return_value=detection) as scanner, \
+             patch.object(antivirus.time, "time", return_value=100):
             worker.scan_if_due()
-            scanner.assert_called_once_with(paths)
+            scanner.assert_called_once_with(paths, daemon=None)
 
-        def scan(received_paths):
+        def scan(received_paths, *, daemon):
             self.assertEqual(paths, received_paths)
+            self.assertIsNone(daemon)
             self.assertFalse(worker.request())
             return clean
 
-        with patch.object(checks, "antivirus", side_effect=scan) as scanner, \
-             patch.object(checks.time, "time", return_value=200):
+        with patch.object(antivirus, "scan", side_effect=scan) as scanner, \
+             patch.object(antivirus.time, "time", return_value=200):
             worker.scan_if_due()
             scanner.assert_not_called()
             self.assertTrue(worker.request())
@@ -243,8 +245,42 @@ class SystemChecksTests(unittest.TestCase):
     def test_incomplete_antivirus_scans_are_retried_early(self):
         report = {"at": 200, "boot_id": BOOT_ID, "interval_minutes": 1440}
         for check in ({"status": "warn"}, {"status": "fail", "scan_errors": 2}):
-            self.assertEqual(500, checks.antivirus_next_at({**report, "checks": [check]}, 200))
-        self.assertEqual(200, checks.antivirus_next_at({**report, "boot_id": "previous"}, 200))
+            self.assertEqual(500, antivirus.next_scan_at({**report, "checks": [check]}, 200))
+        self.assertEqual(200, antivirus.next_scan_at({**report, "boot_id": "previous"}, 200))
+
+    def test_antivirus_worker_rolls_back_history_detection_and_review_scope_together(self):
+        paths = [str(self.directory / "incoming")]
+        settings = {"antivirus_paths": paths}
+        worker = antivirus.AntivirusWorker(SimpleNamespace(database=self.database, settings=settings))
+        coverage = {"path": paths[0], "status": "fail", "files_scanned": 1}
+        detection = {**checks.result("clamav", "ClamAV malware scan", "fail", "Test detection"),
+                     "coverage": [coverage]}
+        property_set = store.property_set
+
+        def fail_after_report_write(db, key, value):
+            property_set(db, key, value)
+            if key == "system_checks":
+                raise RuntimeError("Scan result save failed")
+
+        with patch.object(antivirus, "scan", return_value=detection):
+            with patch.object(store, "property_set", side_effect=fail_after_report_write):
+                with self.assertRaisesRegex(RuntimeError, "Scan result save failed"):
+                    worker.scan_if_due()
+            with store.connect(self.database) as db:
+                self.assertEqual([], store.antivirus_history(db, None, None)["results"])
+                self.assertEqual([], db.execute("SELECT id FROM events").fetchall())
+                self.assertEqual([], db.execute("SELECT event_id FROM finding_reviews").fetchall())
+                self.assertNotIn("at", checks.read(db, settings)["antivirus"])
+            worker.scan_if_due()
+
+        with store.connect(self.database) as db:
+            report = checks.read(db, settings)["antivirus"]
+            history, = store.antivirus_history(db, None, None)["results"]
+            review, = db.execute("SELECT events.at, events.title, finding_reviews.paths FROM events "
+                                 "JOIN finding_reviews ON finding_reviews.event_id = events.id")
+        self.assertEqual(report["at"], history["at"])
+        self.assertEqual((report["at"], "ClamAV detected malware", paths),
+                         (review["at"], review["title"], json.loads(review["paths"])))
 
     def test_listener_allowlist_ignores_both_loopbacks(self):
         output = """tcp LISTEN 0 128 127.0.0.1:8765 0.0.0.0:*
