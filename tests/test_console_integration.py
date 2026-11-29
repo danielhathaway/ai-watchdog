@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from watchdog import monitor, store, system_checks
+from watchdog.antivirus import AntivirusWorker
 from watchdog.server import Console
 
 TOKEN = "integration-test-only-token"
@@ -113,7 +114,7 @@ class ConsoleIntegrationTests(unittest.TestCase):
             console.monitor.ready.set()
             self.assertEqual(409, request(console, "POST", path)[0])
             console.monitor.settings["antivirus_paths"] = ["/downloads"]
-            console.monitor.antivirus = system_checks.AntivirusWorker(console.monitor)
+            console.monitor.antivirus = AntivirusWorker(console.monitor)
             self.assertEqual(401, request(console, "POST", path, authorized=False)[0])
             self.assertEqual(403, request(console, "POST", path, headers={"Origin": "http://other.test"})[0])
             self.assertEqual(400, request(console, "POST", path, body=b'{"path":"/"}')[0])

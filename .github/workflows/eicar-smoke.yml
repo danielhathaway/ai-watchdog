@@ -17,6 +17,7 @@ on:
       - 'deploy/ai-watchdog-offhost-sender.*'
       - 'deploy/ai-watchdog-collector.service'
       - 'watchdog/__main__.py'
+      - 'watchdog/antivirus.py'
       - 'watchdog/backups.py'
       - 'watchdog/backup_crypto.py'
       - 'watchdog/backup_health.py'
