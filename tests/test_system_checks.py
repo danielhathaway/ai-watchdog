@@ -496,10 +496,13 @@ udp UNCONN 0 0 *:10001 *:* users:(("wsdd",pid=2,fd=8)) ino:51 sk:ba cgroup:/user
         with patch.object(checks.time, "time", return_value=500), \
              patch.object(checks, "health", return_value=[row]) as health, \
              patch.object(checks.backup_health, "refresh") as backup_health, \
+             patch.object(checks.vulnerabilities, "ubuntu_ecosystem", return_value="Ubuntu:24.04:LTS"), \
+             patch.object(checks.vulnerabilities, "check_feed_health") as feed_health, \
              patch.object(checks, "hardening") as hardening:
             checks.run(monitor)
         health.assert_called_once_with(monitor)
         backup_health.assert_called_once_with(self.database, 500, 26, 170, 20)
+        feed_health.assert_called_once_with(self.database, ["Ubuntu:24.04:LTS", "kev"], 500)
         hardening.assert_not_called()
         with store.connect(self.database) as db:
             report = checks.read(db, settings)
@@ -507,6 +510,42 @@ udp UNCONN 0 0 *:10001 *:* users:(("wsdd",pid=2,fd=8)) ino:51 sk:ba cgroup:/user
             self.assertEqual(120, report["hardening"]["at"])
             events = db.execute("SELECT severity FROM events ORDER BY id").fetchall()
         self.assertEqual(["medium", "high"], [row["severity"] for row in events])
+
+    def test_backup_health_schedule_keeps_its_interval_after_a_failed_check(self):
+        monitor = SimpleNamespace(database=self.database, observe_directory=None,
+                                  settings=configuration(self.directory / "missing.json"))
+        with patch.object(checks.time, "monotonic", return_value=10) as clock, \
+             patch.object(checks.backup_health, "refresh", side_effect=[OSError("unavailable"), None]) as refresh:
+            with self.assertLogs(level="ERROR") as logs:
+                next_check = checks.schedule_backup_health(monitor, 0)
+            self.assertIn("Scheduled backup health check failed", logs.output[0])
+            self.assertEqual(25, next_check)
+            clock.return_value = 24
+            self.assertEqual(25, checks.schedule_backup_health(monitor, next_check))
+            self.assertEqual(1, refresh.call_count)
+            clock.return_value = 25
+            self.assertEqual(40, checks.schedule_backup_health(monitor, next_check))
+            monitor.observe_directory = self.directory
+            clock.return_value = 40
+            self.assertEqual(40, checks.schedule_backup_health(monitor, 40))
+            self.assertEqual(2, refresh.call_count)
+
+    def test_feed_health_schedule_runs_in_observe_mode_and_uses_current_expected_feeds(self):
+        monitor = SimpleNamespace(database=self.database, observe_directory=self.directory)
+        with patch.object(checks.time, "monotonic", return_value=10) as clock, \
+             patch.object(checks.time, "time", return_value=500), \
+             patch.object(checks.vulnerabilities, "ubuntu_ecosystem", return_value=None), \
+             patch.object(checks.vulnerabilities, "check_feed_health") as feed_health:
+            next_check = checks.schedule_vulnerability_feed_health(monitor, 0)
+            self.assertEqual(70, next_check)
+            feed_health.assert_called_once_with(self.database, [], 500)
+            (self.directory / "watchdog-advisories.json").touch()
+            clock.return_value = 69
+            self.assertEqual(70, checks.schedule_vulnerability_feed_health(monitor, next_check))
+            self.assertEqual(1, feed_health.call_count)
+            clock.return_value = 70
+            self.assertEqual(130, checks.schedule_vulnerability_feed_health(monitor, next_check))
+            feed_health.assert_called_with(self.database, ["kev"], 500)
 
     def test_configuration_rejects_invalid_listener_allowlist(self):
         path = self.directory / "config.json"

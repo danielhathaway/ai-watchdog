@@ -489,6 +489,32 @@ def save(database, group, now, rows, *, paths=None):
         store.property_set(db, "system_checks", saved)
 
 
+def schedule_backup_health(monitor, next_check):
+    if monitor.observe_directory is not None or time.monotonic() < next_check:
+        return next_check
+    next_check = time.monotonic() + 15
+    try:
+        backup_health.refresh(monitor.database, time.time(), monitor.settings["backup_upload_max_hours"],
+                              monitor.settings["backup_drill_max_hours"], monitor.settings["backup_verifier_max_minutes"])
+    except (OSError, ValueError):
+        logging.exception("Scheduled backup health check failed")
+    return next_check
+
+
+def schedule_vulnerability_feed_health(monitor, next_check):
+    if time.monotonic() < next_check:
+        return next_check
+    next_check = time.monotonic() + 60
+    try:
+        ecosystem = vulnerabilities.ubuntu_ecosystem(vulnerabilities.os_release())
+        has_manifest = (monitor.database.parent / "watchdog-advisories.json").is_file()
+        expected = ([ecosystem] if ecosystem else []) + (["kev"] if ecosystem or has_manifest else [])
+        vulnerabilities.check_feed_health(monitor.database, expected, time.time())
+    except (OSError, ValueError):
+        logging.exception("Scheduled vulnerability feed health check failed")
+    return next_check
+
+
 def run(monitor):
     collectors = (("health", lambda: health(monitor)), ("hardening", lambda: hardening(monitor.settings)))
     next_backup_check = 0
@@ -497,23 +523,8 @@ def run(monitor):
         if not monitor.ready.is_set():
             continue
         try:
-            if monitor.observe_directory is None and time.monotonic() >= next_backup_check:
-                next_backup_check = time.monotonic() + 15
-                try:
-                    backup_health.refresh(monitor.database, time.time(), monitor.settings["backup_upload_max_hours"],
-                                          monitor.settings["backup_drill_max_hours"],
-                                          monitor.settings["backup_verifier_max_minutes"])
-                except (OSError, ValueError):
-                    logging.exception("Scheduled backup health check failed")
-            if time.monotonic() >= next_feed_check:
-                next_feed_check = time.monotonic() + 60
-                try:
-                    ecosystem = vulnerabilities.ubuntu_ecosystem(vulnerabilities.os_release())
-                    has_manifest = (monitor.database.parent / "watchdog-advisories.json").is_file()
-                    expected = ([ecosystem] if ecosystem else []) + (["kev"] if ecosystem or has_manifest else [])
-                    vulnerabilities.check_feed_health(monitor.database, expected, time.time())
-                except (OSError, ValueError):
-                    logging.exception("Scheduled vulnerability feed health check failed")
+            next_backup_check = schedule_backup_health(monitor, next_backup_check)
+            next_feed_check = schedule_vulnerability_feed_health(monitor, next_feed_check)
             with store.connect(monitor.database) as db:
                 saved = read(db, monitor.settings)
             for group, collect in collectors:
