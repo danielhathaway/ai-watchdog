@@ -37,6 +37,7 @@ on:
       - 'watchdog/server.py'
       - 'watchdog/store.py'
       - 'watchdog/vulnerabilities.py'
+      - 'watchdog/vulnerability_cli.py'
       - 'watchdog/userspace.py'
       - 'watchdog/runtime_processes.py'
       - 'watchdog/static/**'
