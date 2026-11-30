@@ -55,7 +55,7 @@ class VulnerabilitiesTests(unittest.TestCase):
     def test_cli_rejects_refresh_as_the_wrong_account_before_opening_sqlite(self):
         args = ["watchdog", "vulnerabilities", "--directory", str(self.directory), "refresh"]
         with patch("sys.argv", args), patch("sys.stderr", new_callable=io.StringIO) as stderr, \
-             patch("watchdog.__main__.os.geteuid", return_value=os.geteuid() + 1), \
+             patch("watchdog.vulnerability_cli.os.geteuid", return_value=os.geteuid() + 1), \
              patch("watchdog.store.initialize") as initialize, patch("watchdog.__main__.os.umask"):
             with self.assertRaises(SystemExit) as error:
                 main()
