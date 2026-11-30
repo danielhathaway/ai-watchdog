@@ -19,6 +19,7 @@ on:
       - 'watchdog/__main__.py'
       - 'watchdog/antivirus.py'
       - 'watchdog/backups.py'
+      - 'watchdog/backup_cli.py'
       - 'watchdog/backup_crypto.py'
       - 'watchdog/backup_health.py'
       - 'watchdog/backup_verifier.py'
