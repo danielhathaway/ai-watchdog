@@ -28,6 +28,7 @@ on:
       - 'watchdog/certificates.py'
       - 'watchdog/collector.py'
       - 'watchdog/offhost.py'
+      - 'watchdog/offhost_cli.py'
       - 'watchdog/notifications.py'
       - 'watchdog/common.py'
       - 'watchdog/monitor.py'
