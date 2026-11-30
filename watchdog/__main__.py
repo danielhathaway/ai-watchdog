@@ -5,9 +5,7 @@ import os
 import secrets
 import signal
 import sqlite3
-import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 from .common import BASELINE, CONFIG, MONITOR_RUNTIME, configuration, write_json
@@ -149,21 +147,13 @@ def main():
             parser.exit(1, f"Off-host {args.operation} failed: {error}\n")
         return
     if args.command == "backup-result":
-        from . import backup_health
+        from .backup_cli import record_result
 
-        try:
-            backup_health.record(args.job, time.time(), os.environ)
-        except (OSError, ValueError) as error:
-            parser.exit(1, f"Could not record scheduled backup result: {error}\n")
-        return
+        return record_result(args, parser)
     if args.command == "backup-verifier":
-        from . import backup_verifier
+        from .backup_cli import sync_verifier
 
-        try:
-            backup_verifier.sync(args.operation, time.time())
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            parser.exit(1, f"Could not sync verifier status: {error}\n")
-        return
+        return sync_verifier(args, parser)
     if args.command == "demo":
         if not 1024 <= args.port <= 65535:
             parser.error("Demo port must be between 1024 and 65535")
@@ -183,47 +173,9 @@ def main():
 
         return run(args, parser)
     if args.command in {"rollback", "backups"}:
-        from contextlib import nullcontext
+        from .backup_cli import run
 
-        from . import backup_crypto, backup_job, backups
-        from .rollback import Deployment, RollbackError
-
-        if args.config != CONFIG:
-            parser.error("Backup and rollback commands use the installed Watchdog configuration")
-        installation = Deployment(args.desktop)
-        try:
-            if args.command == "rollback":
-                installation.rollback(args.source)
-                print("Rollback completed. The dashboard health check passed.")
-            elif args.operation == "create":
-                print(f"Backup created: {installation.create_backup()}")
-            elif args.operation == "list":
-                print(json.dumps(backups.inventory(installation.backups), indent=2))
-            elif args.operation in {"publish", "drill"}:
-                options = backup_job.settings(args.job.absolute(), args.operation)
-                if args.operation == "publish":
-                    name = backup_job.publish(installation, options)
-                    print(f"Encrypted backup uploaded and verified: {name}")
-                else:
-                    name = backup_job.drill(options, args.desktop, args.archive)
-                    print(f"Isolated restore drill passed the authenticated dashboard health check: {name}")
-            elif args.operation == "export":
-                backup_crypto.export_backup(args.source.resolve(strict=True), args.destination.absolute(), args.recipient)
-                print(f"Encrypted backup exported: {args.destination}")
-            else:
-                source = args.source.resolve(strict=True)
-                opened = (backup_crypto.open_encrypted(source, args.identity.absolute()) if args.identity
-                          else nullcontext(source))
-                with opened as backup_directory:
-                    if args.operation == "verify":
-                        backups.verify(backup_directory)
-                        print("Backup verification passed.")
-                    else:
-                        installation.restore(backup_directory)
-                        print("Restore completed. The dashboard health check passed.")
-        except (RollbackError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
-            parser.exit(1, f"{args.command} failed: {error}\n")
-        return
+        return run(args, parser)
     if args.command == "baseline" and args.directory is not None:
         from .system_checks import record_baseline
 
