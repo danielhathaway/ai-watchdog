@@ -434,6 +434,18 @@ systemctl --user enable --now ai-watchdog-observe-offhost-sender.timer
 
 Use the command for your installation type. The sender makes a scheduled attempt every 30 seconds with up to 32 pending events per request. Failed deliveries remain pending while the events are retained locally. Allow enough time for normal monitor and sender delays when choosing a silence threshold, and keep the endpoint and collector clocks synchronized. On the collector, `journalctl -u ai-watchdog-collector.service` shows silence and recovery transitions.
 
+Read the local sender's status as the account that owns the monitor database. Run the system command from `/opt/ai-watchdog` and the user command from the installed checkout.
+
+```sh
+# System endpoint
+sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host sender-status
+
+# User endpoint
+python3 -B -m watchdog off-host sender-status --directory .watchdog
+```
+
+The JSON output includes the last sender attempt and last acknowledged delivery as Unix timestamps, a sanitized failure reason that clears on successful delivery, and the count and age of retained pending high- and critical-severity events. The backlog includes events awaiting their first send and is relative to the destination last used to prepare a batch. An empty backlog has a `null` age. The command reads the monitor database in read-only mode.
+
 ### Coverage limits
 
 This is a host-side detection and containment layer. It covers the host network namespace and the listed signals. Full-system hangs, a compromised kernel, and a sufficiently privileged attacker can defeat host-local enforcement. A separate switch, gateway, or management controller is required for containment when the host itself cannot execute. Payload inspection, malware scanning, and operating-system patch management are outside the implemented coverage.
@@ -489,11 +501,29 @@ Run the two-host outage check with the same verified Ubuntu image. It uses separ
 python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img
 ```
 
+To check real Ethernet delivery from a Raspberry Pi, run the smoke test on the collector machine with the Pi's trusted SSH alias and the collector machine's IPv4 address on that link. The collector machine needs Python, OpenSSH, OpenSSL, and `tar`. The Pi needs Python, `tar`, and a regular SSH account. Both clocks must be synchronized.
+
+```sh
+python3 -B tests/smoke/offhost_pi.py rpi5-test 192.168.253.1
+```
+
+The test stages the current checkout's Python modules on the Pi and uses a synthetic heartbeat, synthetic events, and private temporary state on both machines. It pauses test sends while Ethernet stays up, verifies that `sender-status` shows the backlog growing and checks for a single silence alert. On recovery, it checks that the backlog drains and that the collector deduplicates the retried critical event. It needs no elevated account on either machine and cleans up the temporary collector and endpoint state when it exits. A successful run prints `WATCHDOG_OFFHOST_PI_PASS`.
+
 GitHub Actions runs the EICAR smoke test on pull requests and pushes to `main` that touch the installers, antivirus integration, or smoke test. The workflow also supports manual runs from the Actions tab.
 
 The backup-restore scenario creates a real backup on one VM and verifies it on a separately installed VM with a different machine ID. It checks that configuration, dashboard access, acknowledged EICAR evidence, and timed antivirus history survive the restore.
 
 The system-backup-restore scenario requires `age-keygen` and `rclone` on the host. It verifies EICAR detection under Ubuntu's unchanged ClamD AppArmor profile and exercises ClamScan fallback. The storage fixture tests normal retention and enforces write-once rules on a separate archive directory. The test checks missed uploads, overdue drills and their recoveries, confirms overwrites and deletes are refused, then restores pre-rotation and post-rotation archives on a fresh Ubuntu VM using their respective keys. A separate primary VM imports the verifier's signed report and shows the alerts in its dashboard. The temporary private age identities are supplied only to the restore VM.
+
+### Opt-in ARM64 release check
+
+Run the release check from a checkout on the machine connected to the Pi. Use a trusted SSH alias and two trusted local Git refs with distinct Watchdog package contents. Set `--baseline` to the previous release and `--candidate` to the commit you plan to release. The Pi needs Python, `tar`, and a regular SSH account with an active systemd user manager. With no arguments the release command prints a skip and exits before connecting.
+
+```sh
+python3 -B tests/release_check.py --arm64-pi rpi5-test --baseline 1155857 --candidate HEAD
+```
+
+The check runs the upgrade and desktop rollback with committed application files, private temporary state, and dedicated observe-only user services on a loopback port. It records the installed commit at each stage and verifies configuration, dashboard authentication, event history, and the rollback backup. After cleanup it compares the installed system Watchdog units' state, process IDs, and restart counts with their values before the test. A passing run prints `WATCHDOG_ARM64_UPGRADE_ROLLBACK_PASS`. A failed enabled check exits nonzero.
 
 ### Benchmark multi-path antivirus scans
 

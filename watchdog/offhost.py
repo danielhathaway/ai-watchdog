@@ -3,9 +3,11 @@
 import fcntl
 import http.client
 import json
+import logging
 import math
 import os
 import re
+import sqlite3
 import ssl
 import time
 from contextlib import contextmanager
@@ -26,6 +28,8 @@ MAX_BODY = 1024 * 1024
 REQUEST_TIMEOUT = 8
 ROUTE = "/v1/endpoints/"
 TICKS = 1_000_000_000
+SENDER_STATUS = "offhost_sender_status"
+EMPTY_STATUS = {"last_attempt_at": None, "last_success_at": None, "last_failure_reason": None}
 
 
 @contextmanager
@@ -132,6 +136,26 @@ def pending(db, destination):
     )]
 
 
+def sender_status(directory):
+    database = directory / "monitor.sqlite3"
+    if not database.is_file():
+        raise ValueError("Endpoint monitor database is missing")
+    with store.connect(database, read_only=True) as db:
+        db.execute("BEGIN")
+        status = store.property_get(db, SENDER_STATUS, EMPTY_STATUS)
+        has_delivery = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='offhost_delivery'"
+        ).fetchone()
+        query = "SELECT count(*), min(e.at) FROM events e WHERE e.severity IN ('high','critical')"
+        if has_delivery:
+            query += " AND NOT EXISTS (SELECT 1 FROM offhost_delivery d WHERE d.event_id=e.id AND d.delivered<>0)"
+        count, oldest = db.execute(query).fetchone()
+    return {
+        **status, "pending_events": count,
+        "oldest_pending_age_seconds": None if oldest is None else max(0.0, time.time() - oldest),
+    }
+
+
 def transmit(host, port, endpoint, key, ca, packet):
     context = ssl.create_default_context(cafile=ca)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -148,28 +172,59 @@ def transmit(host, port, endpoint, key, ca, packet):
         connection.close()
 
 
+def delivery_failure(error):
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "Collector TLS certificate verification failed"
+    if isinstance(error, ssl.SSLError):
+        return "Collector TLS handshake failed"
+    if isinstance(error, TimeoutError):
+        return "Collector connection or response timed out"
+    if isinstance(error, ValueError):
+        return "Collector rejected the report or returned an invalid response"
+    return "Collector connection or delivery failed"
+
+
 def send(directory, runtime, settings, config):
-    endpoint, host, port, key, ca = sender_settings(config)
     database = directory / "monitor.sqlite3"
     if not database.is_file():
         raise ValueError("Endpoint monitor database is missing")
     with exclusive(directory, "offhost-send.lock"):
         store.initialize(database)
         with store.connect(database) as db:
-            events = pending(db, [host, port, endpoint])
+            status = {**store.property_get(db, SENDER_STATUS, EMPTY_STATUS), "last_attempt_at": time.time()}
+            store.property_set(db, SENDER_STATUS, status)
+        failure = "Sender settings or credentials could not be loaded"
         try:
-            responder.heartbeat(os.geteuid(), uptime(), settings, runtime=runtime)
-            boot = BOOT_ID
-        except (OSError, ValueError, RecursionError):
-            boot = None
-        if boot is None and not events:
-            return {"heartbeat": False, "events": 0}
-        for event in events:
-            for field, limit in EVENT_FIELDS.items():
-                event[field] = event[field][:limit].encode("utf-8", "replace").decode("utf-8")
-        packet = {"version": VERSION, "sent_at": time.time_ns(), "boot_id": boot, "events": events}
-        transmit(host, port, endpoint, key, ca, packet)
-        with store.connect(database) as db:
-            db.executemany("UPDATE offhost_delivery SET delivered=1 WHERE export_id=?",
-                           ((event["id"],) for event in events))
+            endpoint, host, port, key, ca = sender_settings(config)
+            failure = "Sender delivery state could not be updated"
+            with store.connect(database) as db:
+                events = pending(db, [host, port, endpoint])
+            try:
+                responder.heartbeat(os.geteuid(), uptime(), settings, runtime=runtime)
+                boot = BOOT_ID
+            except (OSError, ValueError, RecursionError):
+                boot = None
+            if boot is None and not events:
+                return {"heartbeat": False, "events": 0}
+            for event in events:
+                for field, limit in EVENT_FIELDS.items():
+                    event[field] = event[field][:limit].encode("utf-8", "replace").decode("utf-8")
+            packet = {"version": VERSION, "sent_at": time.time_ns(), "boot_id": boot, "events": events}
+            try:
+                transmit(host, port, endpoint, key, ca, packet)
+            except (OSError, ValueError, RecursionError) as error:
+                failure = delivery_failure(error)
+                raise
+            with store.connect(database) as db:
+                db.executemany("UPDATE offhost_delivery SET delivered=1 WHERE export_id=?",
+                               ((event["id"],) for event in events))
+                store.property_set(db, SENDER_STATUS,
+                                   {**status, "last_success_at": time.time(), "last_failure_reason": None})
+        except (OSError, ValueError, RecursionError, sqlite3.Error):
+            try:
+                with store.connect(database) as db:
+                    store.property_set(db, SENDER_STATUS, {**status, "last_failure_reason": failure})
+            except sqlite3.Error:
+                logging.warning("Unable to record off-host sender failure")
+            raise
         return {"heartbeat": boot is not None, "events": len(events)}

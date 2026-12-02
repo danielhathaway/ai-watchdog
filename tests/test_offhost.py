@@ -91,6 +91,25 @@ class OffHostTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertNotEqual(initial["id"], replacement["id"])
 
+    def test_sender_status_reads_legacy_and_unregistered_events_without_writing(self):
+        database = self.root / "monitor.sqlite3"
+        store.initialize(database)
+        with store.connect(database) as db:
+            db.execute("DROP TABLE offhost_delivery")
+            store.event(db, NOW - 500, "medium", "fixture", "Old medium event")
+            store.event(db, NOW - 60, "high", "fixture", "Oldest eligible event")
+            for index in range(offhost.BATCH):
+                store.event(db, NOW - index, "critical", "fixture", f"Critical event {index}")
+        with patch.object(offhost.time, "time", return_value=NOW):
+            self.assertEqual({
+                "last_attempt_at": None, "last_success_at": None, "last_failure_reason": None,
+                "pending_events": offhost.BATCH + 1, "oldest_pending_age_seconds": 60,
+            }, offhost.sender_status(self.root))
+        with store.connect(database) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='offhost_delivery'").fetchone())
+            self.assertIsNone(store.property_get(db, offhost.SENDER_STATUS))
+        self.assertFalse((self.root / "offhost-send.lock").exists())
+
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is required for off-host TLS integration")
     def test_verified_tls_delivery_and_acknowledgment_retry(self):
         certificate = self.root / "collector.pem"
@@ -145,7 +164,18 @@ class OffHostTests(unittest.TestCase):
                 offhost.send(self.root, self.root, settings, config)
         with store.connect(database) as db:
             self.assertEqual(0, db.execute("SELECT delivered FROM offhost_delivery").fetchone()[0])
+        failed = offhost.sender_status(self.root)
+        self.assertEqual(1, failed["pending_events"])
+        self.assertIsNotNone(failed["last_attempt_at"])
+        self.assertIsNone(failed["last_success_at"])
+        self.assertEqual("Collector connection or delivery failed", failed["last_failure_reason"])
         self.assertEqual({"heartbeat": True, "events": 1}, offhost.send(self.root, self.root, settings, config))
+        recovered = offhost.sender_status(self.root)
+        self.assertEqual(0, recovered["pending_events"])
+        self.assertIsNone(recovered["oldest_pending_age_seconds"])
+        self.assertIsNone(recovered["last_failure_reason"])
+        self.assertGreaterEqual(recovered["last_success_at"], recovered["last_attempt_at"])
+        self.assertGreaterEqual(recovered["last_attempt_at"], failed["last_attempt_at"])
         state = collector.status(self.database, 10)
         self.assertEqual(["One high alert"], [row["title"] for row in state["events"]])
         self.assertEqual("reporting", state["endpoints"][0]["status"])
@@ -157,3 +187,6 @@ class OffHostTests(unittest.TestCase):
         previous = collector.status(self.database, 10)["endpoints"][0]["last_heartbeat"]
         self.assertEqual({"heartbeat": False, "events": 1}, offhost.send(self.root, self.root, settings, config))
         self.assertEqual(previous, collector.status(self.database, 10)["endpoints"][0]["last_heartbeat"])
+        last_success = offhost.sender_status(self.root)["last_success_at"]
+        self.assertEqual({"heartbeat": False, "events": 0}, offhost.send(self.root, self.root, settings, config))
+        self.assertEqual(last_success, offhost.sender_status(self.root)["last_success_at"])
