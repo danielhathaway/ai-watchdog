@@ -421,11 +421,31 @@ On each system endpoint, save `/etc/ai-watchdog/off-host-sender.json` with mode 
   "endpoint": "laptop",
   "url": "https://collector.example.net:9443",
   "key_file": "laptop-offhost.key",
-  "ca_file": "collector-ca.pem"
+  "ca_file": "collector-ca.pem",
+  "history": "new-only"
 }
 ```
 
-Use the same endpoint name and key at both ends. Omit `ca_file` when the collector certificate chains to the system trust store. Enable the timer explicitly after starting the local monitor. Desktop installs use the same sender configuration and a user-owned key under `.watchdog`.
+Use the same endpoint name and key at both ends. Omit `ca_file` when the collector certificate chains to the system trust store. Desktop installs use the same sender configuration and a user-owned key under `.watchdog`.
+
+With the local monitor running, preview enrollment before enabling the sender. Run the system command from `/opt/ai-watchdog` and the user command from the installed checkout.
+
+```sh
+# System endpoint
+sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host enrollment-preview \
+    --settings /etc/ai-watchdog/off-host-sender.json
+
+# User endpoint
+python3 -B -m watchdog off-host enrollment-preview --directory .watchdog \
+    --settings .watchdog/off-host-sender.json
+```
+
+The read-only preview shows the count and oldest age of retained high and critical events, the initial queue size for each history choice, and whether the destination needs enrollment. You can leave `history` out while previewing. Set it explicitly before the first send to a new destination.
+
+- `new-only` starts with an empty queue. High and critical events recorded after the sender first prepares a batch for that destination become eligible for delivery.
+- `backfill` queues all retained high and critical events, including events recorded before enrollment.
+
+The choice takes effect when the sender first prepares a batch. Existing destinations continue with their recorded queue, including when upgrading from a configuration without `history`. Changing the collector host, port, or endpoint name requires a history choice for the new destination. After reviewing the preview, enable the timer for your installation type.
 
 ```sh
 sudo systemctl enable --now ai-watchdog-offhost-sender.timer
@@ -505,9 +525,10 @@ To check real Ethernet delivery from a Raspberry Pi, run the smoke test on the c
 
 ```sh
 python3 -B tests/smoke/offhost_pi.py rpi5-test 192.168.253.1
+python3 -B tests/smoke/offhost_pi.py rpi5-test 192.168.253.1 --history new-only
 ```
 
-The test stages the current checkout's Python modules on the Pi and uses a synthetic heartbeat, synthetic events, and private temporary state on both machines. It pauses test sends while Ethernet stays up, verifies that `sender-status` shows the backlog growing and checks for a single silence alert. On recovery, it checks that the backlog drains and that the collector deduplicates the retried critical event. It needs no elevated account on either machine and cleans up the temporary collector and endpoint state when it exits. A successful run prints `WATCHDOG_OFFHOST_PI_PASS`.
+The test stages the current checkout's Python modules on the Pi and uses a synthetic heartbeat, synthetic events, and private temporary state on both machines. It checks the enrollment preview and the selected history choice. It pauses test sends while Ethernet stays up, verifies that `sender-status` shows the backlog growing and checks for a single silence alert. On recovery, it checks that the backlog drains and that the collector deduplicates the retried critical event. It needs no elevated account on either machine and cleans up the temporary collector and endpoint state when it exits. A successful run prints `WATCHDOG_OFFHOST_PI_PASS`.
 
 GitHub Actions runs the EICAR smoke test on pull requests and pushes to `main` that touch the installers, antivirus integration, or smoke test. The workflow also supports manual runs from the Actions tab.
 

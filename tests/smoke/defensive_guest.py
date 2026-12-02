@@ -238,7 +238,7 @@ def offhost_collection():
     }))
     sender.write_text(json.dumps({
         "url": f"https://127.0.0.1:{port}", "endpoint": "fixture-endpoint",
-        "key_file": credential.name, "ca_file": certificate.name,
+        "key_file": credential.name, "ca_file": certificate.name, "history": "backfill",
     }))
     account = pwd.getpwnam("ai-watchdog")
     for path in (tls_key, credential, receiver, sender):
