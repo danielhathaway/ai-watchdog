@@ -29,7 +29,14 @@ REQUEST_TIMEOUT = 8
 ROUTE = "/v1/endpoints/"
 TICKS = 1_000_000_000
 SENDER_STATUS = "offhost_sender_status"
+DESTINATION = "offhost_destination"
+HISTORY_CHOICES = {"new-only", "backfill"}
+EXCLUDED = 2  # Keep skipped rows out of the queue until their local events expire.
 EMPTY_STATUS = {"last_attempt_at": None, "last_success_at": None, "last_failure_reason": None}
+
+
+class EnrollmentRequired(ValueError):
+    pass
 
 
 @contextmanager
@@ -69,7 +76,7 @@ def read_key(path):
 
 
 def sender_settings(path):
-    data = read_settings(path, {"endpoint", "url", "key_file"}, {"ca_file"})
+    data = read_settings(path, {"endpoint", "url", "key_file"}, {"ca_file", "history"})
     endpoint, url = data["endpoint"], data["url"]
     if not isinstance(endpoint, str) or not ENDPOINT.fullmatch(endpoint):
         raise ValueError("Invalid off-host endpoint name")
@@ -80,9 +87,12 @@ def sender_settings(path):
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
             or parsed.path not in {"", "/"} or parsed.query or parsed.fragment or not 1 <= port <= 65535):
         raise ValueError("Use an HTTPS collector origin without credentials or a path")
-    key = read_key(filename(path.parent, data["key_file"]))
+    history = data.get("history")
+    if "history" in data and (not isinstance(history, str) or history not in HISTORY_CHOICES):
+        raise ValueError('Set sender history to "new-only" or "backfill"')
+    key_file = filename(path.parent, data["key_file"])
     ca = filename(path.parent, data["ca_file"]) if "ca_file" in data else None
-    return endpoint, parsed.hostname, port, key, ca
+    return [parsed.hostname, port, endpoint], key_file, ca, history
 
 
 def valid_text(value, limit):
@@ -119,11 +129,20 @@ def validate_payload(raw, now):
     return packet
 
 
-def pending(db, destination):
+def pending(db, destination, history):
     db.execute("BEGIN IMMEDIATE")
-    if store.property_get(db, "offhost_destination") != destination:
-        db.execute("UPDATE offhost_delivery SET delivered=0")
-        store.property_set(db, "offhost_destination", destination)
+    if store.property_get(db, DESTINATION) != destination:
+        if history == "new-only":
+            db.execute(
+                "INSERT INTO offhost_delivery(event_id,delivered) SELECT id,? FROM events "
+                "WHERE severity IN ('high','critical') "
+                "ON CONFLICT(event_id) DO UPDATE SET delivered=excluded.delivered", (EXCLUDED,),
+            )
+        elif history == "backfill":
+            db.execute("UPDATE offhost_delivery SET delivered=0")
+        else:
+            raise EnrollmentRequired('Set sender history to "new-only" or "backfill" before enrolling this destination')
+        store.property_set(db, DESTINATION, destination)
     db.execute(
         "INSERT INTO offhost_delivery(event_id) SELECT id FROM events "
         "WHERE severity IN ('high','critical') AND NOT EXISTS "
@@ -136,24 +155,45 @@ def pending(db, destination):
     )]
 
 
-def sender_status(directory):
+def monitor_database(directory):
     database = directory / "monitor.sqlite3"
     if not database.is_file():
         raise ValueError("Endpoint monitor database is missing")
+    return database
+
+
+def event_totals(db, *, pending_only):
+    query = "SELECT count(*), min(e.at) FROM events e WHERE e.severity IN ('high','critical')"
+    if pending_only and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='offhost_delivery'"
+    ).fetchone():
+        query += " AND NOT EXISTS (SELECT 1 FROM offhost_delivery d WHERE d.event_id=e.id AND d.delivered<>0)"
+    count, oldest = db.execute(query).fetchone()
+    return count, None if oldest is None else max(0.0, time.time() - oldest)
+
+
+def enrollment_preview(directory, config):
+    destination, _, _, history = sender_settings(config)
+    with store.connect(monitor_database(directory), read_only=True) as db:
+        db.execute("BEGIN")
+        required = store.property_get(db, DESTINATION) != destination
+        count, age = event_totals(db, pending_only=False)
+        choices = {"new-only": 0, "backfill": count} if required else None
+        queued = choices.get(history) if required else event_totals(db, pending_only=True)[0]
+    return {
+        "endpoint": destination[2], "enrollment_required": required, "history": history,
+        "retained_events": count, "oldest_retained_age_seconds": age,
+        "initial_queue_by_history": choices, "pending_events": queued,
+    }
+
+
+def sender_status(directory):
+    database = monitor_database(directory)
     with store.connect(database, read_only=True) as db:
         db.execute("BEGIN")
         status = store.property_get(db, SENDER_STATUS, EMPTY_STATUS)
-        has_delivery = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='offhost_delivery'"
-        ).fetchone()
-        query = "SELECT count(*), min(e.at) FROM events e WHERE e.severity IN ('high','critical')"
-        if has_delivery:
-            query += " AND NOT EXISTS (SELECT 1 FROM offhost_delivery d WHERE d.event_id=e.id AND d.delivered<>0)"
-        count, oldest = db.execute(query).fetchone()
-    return {
-        **status, "pending_events": count,
-        "oldest_pending_age_seconds": None if oldest is None else max(0.0, time.time() - oldest),
-    }
+        count, age = event_totals(db, pending_only=True)
+    return {**status, "pending_events": count, "oldest_pending_age_seconds": age}
 
 
 def transmit(host, port, endpoint, key, ca, packet):
@@ -185,9 +225,7 @@ def delivery_failure(error):
 
 
 def send(directory, runtime, settings, config):
-    database = directory / "monitor.sqlite3"
-    if not database.is_file():
-        raise ValueError("Endpoint monitor database is missing")
+    database = monitor_database(directory)
     with exclusive(directory, "offhost-send.lock"):
         store.initialize(database)
         with store.connect(database) as db:
@@ -195,10 +233,12 @@ def send(directory, runtime, settings, config):
             store.property_set(db, SENDER_STATUS, status)
         failure = "Sender settings or credentials could not be loaded"
         try:
-            endpoint, host, port, key, ca = sender_settings(config)
+            destination, key_file, ca, history = sender_settings(config)
+            host, port, endpoint = destination
+            key = read_key(key_file)
             failure = "Sender delivery state could not be updated"
             with store.connect(database) as db:
-                events = pending(db, [host, port, endpoint])
+                events = pending(db, destination, history)
             try:
                 responder.heartbeat(os.geteuid(), uptime(), settings, runtime=runtime)
                 boot = BOOT_ID
@@ -220,7 +260,9 @@ def send(directory, runtime, settings, config):
                                ((event["id"],) for event in events))
                 store.property_set(db, SENDER_STATUS,
                                    {**status, "last_success_at": time.time(), "last_failure_reason": None})
-        except (OSError, ValueError, RecursionError, sqlite3.Error):
+        except (OSError, ValueError, RecursionError, sqlite3.Error) as error:
+            if isinstance(error, EnrollmentRequired):
+                failure = str(error)
             try:
                 with store.connect(database) as db:
                     store.property_set(db, SENDER_STATUS, {**status, "last_failure_reason": failure})

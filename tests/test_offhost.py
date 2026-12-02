@@ -82,12 +82,12 @@ class OffHostTests(unittest.TestCase):
         with store.connect(db) as connection:
             first = store.event(connection, NOW, "high", "unit", "First")
         with store.connect(db) as connection:
-            initial, = offhost.pending(connection, ["localhost", 8443, "a"])
+            initial, = offhost.pending(connection, ["localhost", 8443, "a"], "backfill")
         with store.connect(db) as connection:
             connection.execute("DELETE FROM events")
             second = store.event(connection, NOW, "high", "unit", "Second")
         with store.connect(db) as connection:
-            replacement, = offhost.pending(connection, ["localhost", 8443, "a"])
+            replacement, = offhost.pending(connection, ["localhost", 8443, "a"], None)
         self.assertEqual(first, second)
         self.assertNotEqual(initial["id"], replacement["id"])
 
@@ -109,6 +109,54 @@ class OffHostTests(unittest.TestCase):
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='offhost_delivery'").fetchone())
             self.assertIsNone(store.property_get(db, offhost.SENDER_STATUS))
         self.assertFalse((self.root / "offhost-send.lock").exists())
+
+    def test_first_enrollment_preview_and_new_only_exclude_retained_events(self):
+        database = self.root / "monitor.sqlite3"
+        store.initialize(database)
+        with store.connect(database) as db:
+            old_id = store.event(db, NOW, "high", "fixture", "Retained high")
+            store.event(db, NOW, "medium", "fixture", "Retained medium")
+        config = self.root / "sender.json"
+        key = self.root / "endpoint.key"
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        settings = {"endpoint": "a", "url": "https://localhost:8443", "key_file": key.name}
+        write_json(config, settings)
+        preview = offhost.enrollment_preview(self.root, config)
+        self.assertTrue(preview["enrollment_required"])
+        self.assertEqual({"new-only": 0, "backfill": 1}, preview["initial_queue_by_history"])
+        self.assertIsNone(preview["pending_events"])
+        self.assertFalse((self.root / "offhost-send.lock").exists())
+        with patch.object(offhost, "transmit") as transmit:
+            with self.assertRaises(offhost.EnrollmentRequired):
+                offhost.send(self.root, self.root, {}, config)
+            transmit.assert_not_called()
+        with store.connect(database) as db:
+            self.assertIsNone(store.property_get(db, offhost.DESTINATION))
+            self.assertEqual(0, db.execute("SELECT count(*) FROM offhost_delivery").fetchone()[0])
+
+        write_json(config, {**settings, "history": "new-only"})
+        self.assertEqual(0, offhost.enrollment_preview(self.root, config)["pending_events"])
+        self.assertEqual({"heartbeat": False, "events": 0}, offhost.send(self.root, self.root, {}, config))
+        self.assertEqual(0, offhost.sender_status(self.root)["pending_events"])
+        self.assertFalse(offhost.enrollment_preview(self.root, config)["enrollment_required"])
+        write_json(config, {**settings, "history": "backfill"})
+        self.assertEqual({"heartbeat": False, "events": 0}, offhost.send(self.root, self.root, {}, config))
+        with store.connect(database) as db:
+            db.execute("DELETE FROM events")
+            new_id = store.event(db, NOW, "critical", "fixture", "New critical")
+        self.assertEqual(old_id, new_id)
+        write_json(config, settings)  # Existing destinations can continue with legacy settings.
+        with patch.object(offhost, "transmit") as transmit:
+            self.assertEqual({"heartbeat": False, "events": 1}, offhost.send(self.root, self.root, {}, config))
+        packet_sent = transmit.call_args.args[-1]
+        self.assertEqual(["New critical"], [event["title"] for event in packet_sent["events"]])
+        self.assertEqual(0, offhost.sender_status(self.root)["pending_events"])
+
+        write_json(config, {**settings, "endpoint": "b"})
+        self.assertTrue(offhost.enrollment_preview(self.root, config)["enrollment_required"])
+        with self.assertRaises(offhost.EnrollmentRequired):
+            offhost.send(self.root, self.root, {}, config)
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is required for off-host TLS integration")
     def test_verified_tls_delivery_and_acknowledgment_retry(self):
@@ -136,7 +184,7 @@ class OffHostTests(unittest.TestCase):
         config = self.root / "sender.json"
         credential = self.root / "endpoint.key"
         write_json(config, {"endpoint": "a", "url": f"https://127.0.0.1:{port}",
-                            "key_file": credential.name, "ca_file": certificate.name})
+                            "key_file": credential.name, "ca_file": certificate.name, "history": "backfill"})
         credential.write_text("a" * 64)
         credential.chmod(0o600)
         database = self.root / "monitor.sqlite3"
@@ -144,6 +192,7 @@ class OffHostTests(unittest.TestCase):
         with store.connect(database) as db:
             store.event(db, time.time(), "high", "fixture", "One high alert")
             store.event(db, time.time(), "medium", "fixture", "Medium event stays local")
+        self.assertEqual(1, offhost.enrollment_preview(self.root, config)["pending_events"])
         write_json(self.root / "heartbeat.json", {"at": uptime(), "boot_id": BOOT_ID, "blocks": {}, "isolate": False})
         settings = {"heartbeat_timeout": 45}
 

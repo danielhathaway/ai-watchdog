@@ -22,6 +22,8 @@ def run(args, parser, *, monitor_state):
             collector.serve(args.directory, args.settings)
         elif args.operation == "sender-status":
             print(json.dumps(telemetry.sender_status(args.directory), indent=2))
+        elif args.operation == "enrollment-preview":
+            print(json.dumps(telemetry.enrollment_preview(args.directory, args.settings), indent=2))
         else:
             database = args.directory / collector.STATE_NAME
             if not database.is_file() or not 1 <= args.limit <= 1000:

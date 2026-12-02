@@ -287,7 +287,7 @@ def smoke(image, work):
             }).encode())
             endpoint.put("off-host-sender.json", json.dumps({
                 "endpoint": ENDPOINT, "url": f"https://{COLLECTOR_IP}:9443", "key_file": "peer.key",
-                "ca_file": "certificate.pem",
+                "ca_file": "certificate.pem", "history": "backfill",
             }).encode())
 
             endpoint.ssh(f"sudo systemctl start {MONITOR}")

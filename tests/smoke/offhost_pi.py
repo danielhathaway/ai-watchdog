@@ -18,7 +18,8 @@ from offhost_vms import matching, wait_for
 REPO = Path(__file__).resolve().parents[2]
 ENDPOINT = "pi-smoke"
 SILENCE_SECONDS = 30
-HIGH = "Pi smoke high-severity fixture"
+RETAINED_HIGH = "Pi smoke high-severity fixture before enrollment"
+NEW_HIGH = "Pi smoke high-severity fixture after enrollment"
 MEDIUM = "Pi smoke medium-severity fixture"
 CRITICAL = "Pi smoke critical fixture queued during outage"
 OUTAGE_HIGH = "Pi smoke high-severity fixture queued during outage"
@@ -78,7 +79,7 @@ def stop(process):
             process.wait()
 
 
-def verify_outage(snapshot, fixture, sender_status):
+def verify_outage(snapshot, fixture, sender_status, preview, history):
     missing_title = f"Endpoint heartbeat missing: {ENDPOINT}"
     recovery_title = f"Endpoint heartbeat recovered: {ENDPOINT}"
 
@@ -93,19 +94,31 @@ def verify_outage(snapshot, fixture, sender_status):
         assert (age >= 0 if count else age is None), status
         return status
 
-    fixture("event", "high", HIGH)
+    fixture("event", "high", RETAINED_HIGH)
     fixture("event", "medium", MEDIUM)
     initial = backlog(1)
     assert initial["last_attempt_at"] is None and initial["last_success_at"] is None, initial
+    enrollment = preview()
+    assert enrollment["enrollment_required"] and enrollment["history"] == history, enrollment
+    assert enrollment["initial_queue_by_history"] == {"new-only": 0, "backfill": 1}, enrollment
+    assert enrollment["pending_events"] == (1 if history == "backfill" else 0), enrollment
+    assert sender_status()["last_attempt_at"] is None, "Preview changed sender state"
+    if history == "new-only":
+        send(0)
+        backlog(0)
+        assert not snapshot()[0]["events"], "New-only enrollment exported retained history"
+        fixture("event", "high", NEW_HIGH)
+    expected_high = RETAINED_HIGH if history == "backfill" else NEW_HIGH
     send(1)
+    assert not preview()["enrollment_required"], "The destination was not recorded"
     delivered = backlog(0)
     assert delivered["last_success_at"] >= delivered["last_attempt_at"], delivered
     before, host = snapshot()
-    high, = matching(before, "events", HIGH)
+    high, = matching(before, "events", expected_high)
     assert high["severity"] == "high" and high["endpoint"] == ENDPOINT, high
     assert host["status"] == "reporting" and not matching(before, "events", MEDIUM), before
     last_heartbeat = host["last_heartbeat"]
-    print("The collector accepted a heartbeat and the high-severity event from the Pi.", flush=True)
+    print(f"The collector accepted a heartbeat and the expected high-severity event in {history} mode.", flush=True)
 
     # Pause only test sends while keeping the Ethernet link and SSH available.
     fixture("event", "critical", CRITICAL)
@@ -150,13 +163,15 @@ def verify_outage(snapshot, fixture, sender_status):
     assert critical["severity"] == "critical" and critical["endpoint"] == ENDPOINT, critical
     assert host["status"] == "reporting" and host["last_heartbeat"] > last_heartbeat, host
     assert len(matching(recovered, "alerts", missing_title)) == 1, recovered
-    assert len(matching(recovered, "events", HIGH)) == 1 and not matching(recovered, "events", MEDIUM), recovered
+    assert len(matching(recovered, "events", expected_high)) == 1, recovered
+    excluded = RETAINED_HIGH if history == "new-only" else NEW_HIGH
+    assert not matching(recovered, "events", excluded) and not matching(recovered, "events", MEDIUM), recovered
     assert len(matching(recovered, "events", OUTAGE_HIGH)) == 1, recovered
     print("The Pi sender reported an empty backlog after delivery and after retry.", flush=True)
     print("The collector recorded one recovery and kept one copy of the critical event after retry.", flush=True)
 
 
-def smoke(host, address, work):
+def smoke(host, address, work, history):
     connection = ssh(host, 'printf "%s\\n" "$SSH_CONNECTION"').split()
     if len(connection) != 4 or connection[0] != address:
         raise ValueError("The collector IP must match this machine's address on the SSH link to the Pi")
@@ -181,6 +196,7 @@ def smoke(host, address, work):
     collector_settings.chmod(0o600)
     (work / "sender.json").write_text(json.dumps({
         "endpoint": ENDPOINT, "url": f"https://{address}:{port}", "key_file": "peer.key", "ca_file": cert.name,
+        "history": history,
     }))
     (work / "config.json").write_text("{}")
     sources = sorted(path.relative_to(REPO) for path in (REPO / "watchdog").glob("*.py"))
@@ -209,6 +225,11 @@ def smoke(host, address, work):
             command = f"cd {remote} && python3 -B -m watchdog off-host sender-status --directory ."
             return json.loads(ssh(host, command))
 
+        def preview():
+            command = (f"cd {remote} && python3 -B -m watchdog off-host enrollment-preview "
+                       "--directory . --settings sender.json")
+            return json.loads(ssh(host, command))
+
         output = stack.enter_context(log.open("wb"))
         collector = subprocess.Popen(cli + ["serve", "--directory", str(work), "--settings", str(collector_settings)],
                                      cwd=REPO, stdout=output, stderr=output)
@@ -229,7 +250,7 @@ def smoke(host, address, work):
         try:
             wait_for("collector readiness", ready, 15)
             print(f"Temporary collector listening on {address}:{port} for {host}.", flush=True)
-            verify_outage(snapshot, fixture, sender_status)
+            verify_outage(snapshot, fixture, sender_status, preview, history)
         except Exception:
             print(log.read_text(), file=sys.stderr, end="")
             raise
@@ -239,11 +260,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", help="Pi SSH destination with an existing trusted host key")
     parser.add_argument("collector_ip", type=ipaddress.IPv4Address, help="This machine's IPv4 address on the Pi link")
+    parser.add_argument("--history", choices=("new-only", "backfill"), default="backfill",
+                        help="History policy to test (default: backfill)")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run Python without optimization so smoke-test assertions are enabled")
     with tempfile.TemporaryDirectory(prefix="watchdog-offhost-pi-") as directory:
-        smoke(args.host, str(args.collector_ip), Path(directory))
+        smoke(args.host, str(args.collector_ip), Path(directory), args.history)
     print("WATCHDOG_OFFHOST_PI_PASS")
 
 
