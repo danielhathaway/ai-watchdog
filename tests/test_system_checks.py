@@ -436,6 +436,25 @@ udp UNCONN 0 0 *:10001 *:* users:(("wsdd",pid=2,fd=8)) ino:51 sk:ba cgroup:/user
             baseline.chmod(0o666)
             self.assertIn("invalid", checks.integrity(baseline, tracked, self.directory)["detail"])
 
+    def test_refresh_application_baseline_keeps_the_previously_trusted_config(self):
+        baseline = self.directory / "watchdog-integrity.json"
+        config = self.directory / "config.json"
+        app = self.directory / "watchdog"
+        app.mkdir()
+        original = app / "original.py"
+        original.write_text("original")
+        config.write_text("trusted")
+        replacement = app / "replacement.py"
+        with patch.object(checks, "targets", side_effect=lambda *args, **kwargs: [config, *app.glob("*.py")]):
+            checks.record_baseline(baseline, config, self.directory)
+            original.unlink()
+            replacement.write_text("new release")
+            config.write_text("drifted")
+            checks.refresh_application_baseline(baseline, app)
+            finding = checks.integrity(baseline, config, self.directory)
+        self.assertEqual("fail", finding["status"])
+        self.assertIn(f"1 added or changed files: {config}", finding["detail"])
+
     def test_integrity_tracks_wsdd_dpkg_hook_and_helpers(self):
         baseline = self.directory / "watchdog-integrity.json"
         config = self.directory / "config.json"

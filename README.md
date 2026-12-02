@@ -47,6 +47,21 @@ sudo cat /var/lib/ai-watchdog/token
 
 The response service starts the monitor. Open [127.0.0.1:8765](http://127.0.0.1:8765) from the monitored machine and enter the token. Use the numeric loopback address shown. The API requires that token and accepts active checks from the dashboard's exact origin. SQLite is stored in the monitor's private state directory. Sample, event, and neighbor records expire after 30 days by default. Supervisor transitions are also written to journald.
 
+### Upgrade the system-wide application
+
+Use a root-controlled Git checkout of the candidate release and the local management console. Review any integrity drift before the upgrade. Pause independent services and timers that use the Watchdog package or write its database, such as an off-host sender or scheduled backup.
+
+```sh
+cd /opt/trusted-watchdog-release
+sudo /usr/bin/python3 -B -m watchdog upgrade "$PWD" --commit HEAD
+cd /opt/ai-watchdog
+/usr/bin/python3 -B -m watchdog installed-commit
+```
+
+The upgrade verifies the current integrity baseline, stops the supervisor before the monitor, and saves a verified backup. It installs the Python package and dashboard assets from the selected Git commit and records its full hash. It checks the installed bytes, refreshes the application entries in the integrity baseline, and starts the monitor only after integrity passes. It then checks the authenticated dashboard and, when the supervisor was active, starts it and checks for a fresh heartbeat. A failed check triggers recovery of the previous application, database, and integrity baseline.
+
+This command covers the application package and dashboard assets. Use the installer for releases that require updated systemd units or a dependency change. `installed-commit` returns `unknown` for older installations without a recorded commit.
+
 ### What it monitors
 
 | Signal | What it measures |
@@ -545,6 +560,14 @@ python3 -B tests/release_check.py --arm64-pi rpi5-test --baseline 1155857 --cand
 ```
 
 The check runs the upgrade and desktop rollback with committed application files, private temporary state, and dedicated observe-only user services on a loopback port. It records the installed commit at each stage and verifies configuration, dashboard authentication, event history, and the rollback backup. After cleanup it compares the installed system Watchdog units' state, process IDs, and restart counts with their values before the test. A passing run prints `WATCHDOG_ARM64_UPGRADE_ROLLBACK_PASS`. A failed enabled check exits nonzero.
+
+Run the verified system-wide upgrade smoke test with a Pi SSH account that has noninteractive sudo and an existing `ai-watchdog` service account.
+
+```sh
+python3 -B tests/smoke/system_upgrade_pi.py rpi5-test
+```
+
+The test uses a private deployment under `/run`, uniquely named systemd services in observe-only mode, and a dedicated loopback dashboard. It verifies a successful upgrade and recovery from a candidate that fails to start. A passing run prints `WATCHDOG_ARM64_SYSTEM_UPGRADE_PASS`.
 
 ### Benchmark multi-path antivirus scans
 

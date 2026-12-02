@@ -82,6 +82,10 @@ def main():
     rollback = actions.add_parser("rollback", help="Back up Watchdog state and install a trusted older checkout")
     rollback.add_argument("source", type=Path, help="Separate local checkout of the trusted rollback version")
     rollback.add_argument("--desktop", action="store_true", help="Roll back the desktop user installation")
+    upgrade = actions.add_parser("upgrade", help="Verify and upgrade the system-wide application from a trusted Git commit")
+    upgrade.add_argument("source", type=Path, help="Root-controlled Git checkout containing the candidate commit")
+    upgrade.add_argument("--commit", default="HEAD", help="Git commit or ref to install")
+    actions.add_parser("installed-commit", help="Show the recorded system-wide application commit")
     backup = actions.add_parser("backups", help="Create, list, verify, or restore Watchdog backups")
     backup.add_argument("--desktop", action="store_true", help="Use the desktop user installation")
     backup_actions = backup.add_subparsers(dest="operation", required=True)
@@ -155,6 +159,10 @@ def main():
         raise SystemExit({"pass": 0, "warn": 1, "fail": 1, "unknown": 2}[report["status"]])
     if args.command == "vulnerabilities":
         from .vulnerability_cli import run
+
+        return run(args, parser)
+    if args.command in {"upgrade", "installed-commit"}:
+        from .upgrade import run
 
         return run(args, parser)
     if args.command in {"rollback", "backups"}:
