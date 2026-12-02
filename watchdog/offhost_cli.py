@@ -5,10 +5,15 @@ import sqlite3
 
 from . import collector, offhost as telemetry
 from .common import MONITOR_RUNTIME, configuration
+from .rollback import RollbackError
 
 
 def run(args, parser, *, monitor_state):
     try:
+        if args.operation == "migrate-collector":
+            collector.migrate(args.from_directory.absolute(), args.directory.absolute())
+            print("Collector database copied and verified.")
+            return
         if args.operation == "serve":
             args.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         metadata = args.directory.stat()
@@ -29,5 +34,5 @@ def run(args, parser, *, monitor_state):
             if not database.is_file() or not 1 <= args.limit <= 1000:
                 raise ValueError("Use an initialized collector directory and a limit between 1 and 1000")
             print(json.dumps(collector.status(database, args.limit), indent=2))
-    except (OSError, ValueError, RecursionError, sqlite3.Error) as error:
+    except (OSError, ValueError, RecursionError, sqlite3.Error, RollbackError) as error:
         parser.exit(1, f"Off-host {args.operation} failed: {error}\n")

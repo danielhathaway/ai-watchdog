@@ -40,9 +40,24 @@ class EnrollmentRequired(ValueError):
 
 
 @contextmanager
-def exclusive(directory, name):
-    fd = os.open(directory / name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+def exclusive(directory, name, *, owner=None):
+    path = directory / name
+    flags = os.O_WRONLY | os.O_NOFOLLOW
+    needs_owner = False
+    if owner is None or os.geteuid() != 0:
+        fd = os.open(path, flags | os.O_CREAT, 0o600)
+    else:
+        try:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = os.open(path, flags)
+        else:
+            needs_owner = True
     with os.fdopen(fd, "wb") as stream:
+        if needs_owner:
+            os.fchown(fd, *owner)
+        if owner is not None and os.fstat(fd).st_uid != owner[0]:
+            raise ValueError("Collector lock ownership does not match its state directory")
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

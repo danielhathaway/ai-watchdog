@@ -3,17 +3,23 @@
 import hmac
 import ipaddress
 import logging
+import os
 import re
 import socket
 import socketserver
 import sqlite3
 import ssl
+import stat
+import tempfile
 import threading
+from contextlib import closing
+from pathlib import Path
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from . import notifications, offhost, store
 from .backup_job import private_file
+from .rollback import backup_database, trusted_directory
 
 STATE_NAME = "telemetry.sqlite3"
 CHECK_SECONDS = 5
@@ -138,6 +144,48 @@ def status(database, limit):
             )],
             "pending_alert_emails": db.execute("SELECT count(*) FROM email_outbox").fetchone()[0],
         }
+
+
+def migration_owner(directory):
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or os.geteuid() not in {0, info.st_uid}:
+        raise ValueError("Use private collector directories owned by the service account")
+    return info.st_uid, info.st_gid
+
+
+def migrate(source, destination):
+    source_owner, destination_owner = migration_owner(source), migration_owner(destination)
+    original = source / STATE_NAME
+    installed = destination / STATE_NAME
+    if source.resolve() == destination.resolve():
+        raise ValueError("Use a separate destination directory")
+    work_parent = destination
+    if os.geteuid() == 0 and destination_owner[0] != 0:
+        work_parent = destination.parent
+        trusted_directory(work_parent)
+    with offhost.exclusive(source, "collector.lock", owner=source_owner), \
+         offhost.exclusive(destination, "collector.lock", owner=destination_owner):
+        if any(os.path.lexists(str(installed) + suffix) for suffix in ("", "-wal", "-shm", "-journal")):
+            raise ValueError("The destination already has collector database files")
+        metadata = original.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != source_owner[0] or metadata.st_mode & 0o077:
+            raise ValueError("Use an existing private collector database owned by the source account")
+        with tempfile.TemporaryDirectory(dir=work_parent, prefix=".collector-migration-") as work:
+            staged = Path(work) / STATE_NAME
+            # Copy the stopped database and its WAL under the service lock. SQLite then
+            # consolidates the committed records and verifies the portable snapshot.
+            backup_database(original, staged)
+            with closing(sqlite3.connect(staged.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                for table in ("endpoints", "received_events", "events", "email_outbox"):
+                    db.execute(f"SELECT 1 FROM {table} LIMIT 1")
+            if os.geteuid() == 0:
+                os.chown(staged, *destination_owner)
+            os.link(staged, installed, follow_symlinks=False)
+            fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 class Handler(BaseHTTPRequestHandler):
