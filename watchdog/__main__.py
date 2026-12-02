@@ -112,6 +112,8 @@ def main():
     sender.add_argument("--settings", type=Path, required=True)
     sender.add_argument("--directory", type=Path, default=MONITOR_STATE)
     sender.add_argument("--runtime", type=Path, help="Directory containing the monitor heartbeat")
+    sending = collection.add_parser("sender-status", help="Read local delivery status and pending event counts")
+    sending.add_argument("--directory", type=Path, default=MONITOR_STATE)
     receiver = collection.add_parser("serve", help="Start the independent HTTPS collector")
     receiver.add_argument("--settings", type=Path, required=True)
     receiver.add_argument("--directory", type=Path, default=collector_state)

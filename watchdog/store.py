@@ -65,8 +65,9 @@ CREATE TABLE IF NOT EXISTS coverage_email (
 
 
 @contextmanager
-def connect(path):
-    with closing(sqlite3.connect(path, timeout=3)) as database:
+def connect(path, *, read_only=False):
+    source = path.absolute().as_uri() + "?mode=ro" if read_only else path
+    with closing(sqlite3.connect(source, timeout=3, uri=read_only)) as database:
         database.row_factory = sqlite3.Row
         database.execute("PRAGMA foreign_keys=ON")
         with database:

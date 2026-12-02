@@ -200,6 +200,46 @@ class VulnerabilitiesTests(unittest.TestCase):
             with store.connect(self.db) as db:
                 self.assertTrue(vuln.summary(db)["previous_boot"])
 
+    def test_raspberry_pi_kernel_fix_requires_booting_the_installed_image(self):
+        # The Pi was running 1064 with both images installed. The 1068 signature
+        # comes from the staged /boot/firmware/vmlinuz. The advisory is synthetic.
+        source = "linux-raspi"
+        old_release, fixed_release = "6.8.0-1064-raspi", "6.8.0-1068-raspi"
+        old_build, fixed_build = "6.8.0-1064.68", "6.8.0-1068.72"
+        inventory = (
+            f"installed\tlinux-image-{old_release}\t{source}\t{old_build}\t{old_build}\n"
+            f"installed\tlinux-image-{fixed_release}\t{source}\t{fixed_build}\t{fixed_build}\n"
+            f"installed\tlinux-modules-{old_release}\t{source}\t{old_build}\t{old_build}\n"
+            f"installed\tlinux-modules-{fixed_release}\t{source}\t{fixed_build}\t{fixed_build}\n"
+            f"installed\tlinux-image-raspi\tlinux-meta-raspi\t{fixed_build}\t{fixed_build}\n"
+        )
+        archive(self.archive, [affected(source, fixed=fixed_build, ecosystem="Ubuntu:24.04:LTS")])
+        os_release = self.directory / "os-release"
+        os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\nVERSION="24.04.5 LTS (Noble Numbat)"\n')
+        signature = self.directory / "version_signature"
+        files = {"/etc/os-release": os_release, "/proc/version_signature": signature}
+
+        def refresh(release, version_signature, boot_id):
+            signature.write_text(version_signature + "\n")
+            with patch.object(vuln, "Path", side_effect=files.__getitem__), \
+                 patch.object(vuln, "command", return_value=inventory), \
+                 patch.object(vuln.platform, "release", return_value=release), \
+                 patch.object(vuln, "BOOT_ID", boot_id):
+                report = vuln.refresh(self.db, archive=self.archive)
+                with store.connect(self.db) as db:
+                    return report, vuln.summary(db)
+
+        pending, pending_summary = refresh(old_release, "Ubuntu 6.8.0-1064.68-raspi 6.8.12", "first-boot")
+        self.assertEqual({"release": old_release, "build": old_build, "boot_id": "first-boot"}, pending["kernel_check"])
+        self.assertEqual({"reboot-required": 2}, pending_summary["fixes"])
+        self.assertEqual({f"linux-image-{old_release}", f"linux-modules-{old_release}"},
+                         {row["component"] for row in vuln.unresolved(pending)})
+
+        active, active_summary = refresh(fixed_release, "Ubuntu 6.8.0-1068.72-raspi 6.8.12", "second-boot")
+        self.assertEqual({"release": fixed_release, "build": fixed_build, "boot_id": "second-boot"},
+                         active["kernel_check"])
+        self.assertEqual({"active": 2}, active_summary["fixes"])
+
     def test_kernel_verification_tracks_a_removed_image_still_running(self):
         archive(self.archive, [affected("linux", fixed="6.8.0-51.51")])
         old_release = "6.8.0-50-generic"
