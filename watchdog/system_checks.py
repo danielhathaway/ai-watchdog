@@ -43,8 +43,12 @@ def wsdd_hook_files():
     return {WSDD_DPKG_HOOK, *(wsdd_policy.STATE.parent / name for name in ("manage.py", "wsdd_policy.py"))}
 
 
-def targets(config, directory):
-    paths = set(APP.rglob("*.py")) | set((APP / "static").glob("*"))
+def application_paths(app):
+    return set(app.rglob("*.py")) | set((app / "static").glob("*"))
+
+
+def targets(config, directory, *, application=None):
+    paths = application_paths(APP if application is None else application)
     paths.add(config.absolute())
     units = []
     if directory is None:
@@ -80,13 +84,20 @@ def targets(config, directory):
     return sorted(paths)
 
 
-def record_baseline(path, config, directory):
-    files = {str(item): fingerprint(item) for item in targets(config, directory)}
+def record_baseline(path, config, directory, *, application=None):
+    files = {str(item): fingerprint(item) for item in targets(config, directory, application=application)}
     write_json(path, {"files": files}, mode=0o644 if directory is None else 0o600)
     return len(files)
 
 
-def integrity(path, config, directory):
+def refresh_application_baseline(path, application):
+    saved = json.loads(path.read_text())["files"]
+    files = {name: evidence for name, evidence in saved.items() if not Path(name).is_relative_to(application)}
+    files.update({str(item): fingerprint(item) for item in application_paths(application)})
+    write_json(path, {"files": files}, mode=0o644)
+
+
+def integrity(path, config, directory, *, application=None):
     name = "Watchdog file integrity"
     try:
         info = path.lstat()
@@ -103,7 +114,7 @@ def integrity(path, config, directory):
     except PROBE_ERRORS:
         return result("files", name, "fail", "The Watchdog file baseline is unreadable or invalid.")
 
-    current = {str(item) for item in targets(config, directory)}
+    current = {str(item) for item in targets(config, directory, application=application)}
     hook_files = {str(item) for item in wsdd_hook_files()}
     changed = sorted(current - expected.keys())
     unreadable = []

@@ -117,7 +117,8 @@ class Deployment:
         return self.systemctl("is-active", "--quiet", unit, check=False).returncode == 0
 
     def stop(self):
-        self.systemctl("stop", self.supervisor, self.monitor)
+        self.systemctl("stop", self.supervisor)
+        self.systemctl("stop", self.monitor)
 
     def start_healthy(self, port, token, supervise):
         self.systemctl("start", self.monitor)
@@ -303,9 +304,12 @@ class Deployment:
                                     f"Backup: {fallback}") from error
             return fallback
 
-    def replace(self, source, port):
+    def replace(self, source, port, *, verify_upgrade=None):
         app = self.root / "watchdog"
         database = self.state / "monitor.sqlite3"
+        action = "Upgrade" if verify_upgrade is not None else "Rollback"
+        baseline = self.config.with_name("watchdog-integrity.json")
+        baseline_mode = stat.S_IMODE(baseline.stat().st_mode) if verify_upgrade is not None else None
         was_active = self.active(self.monitor)
         supervise = self.active(self.supervisor)
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".rollback-") as directory:
@@ -314,7 +318,7 @@ class Deployment:
             copy_package(source / "watchdog", candidate, root_owned=not self.desktop)
             backup = Path(tempfile.mkdtemp(dir=self.backups, prefix="backup-"))
             copy_package(app, backup / "watchdog", root_owned=not self.desktop)
-            print(f"Rollback backup: {backup}", flush=True)
+            print(f"{action} backup: {backup}", flush=True)
             started = False
             token = None
             try:
@@ -325,6 +329,8 @@ class Deployment:
                 os.replace(app, previous)
                 os.replace(candidate, app)
                 started = True
+                if verify_upgrade is not None:
+                    verify_upgrade(app)
                 self.start_healthy(port, token, supervise)
             except (Exception, KeyboardInterrupt) as error:
                 try:
@@ -335,10 +341,16 @@ class Deployment:
                         os.replace(previous, app)
                     if started:
                         restore_database(backup / "state" / "monitor.sqlite3", database, metadata)
+                        if verify_upgrade is not None:
+                            with tempfile.TemporaryDirectory(dir=baseline.parent) as temporary:
+                                replacement = Path(temporary) / baseline.name
+                                copy_regular(backup / "state" / baseline.name, replacement)
+                                replacement.chmod(baseline_mode)
+                                os.replace(replacement, baseline)
                     self.restart_original(port, token, was_active, supervise)
                 except (Exception, KeyboardInterrupt) as recovery:
-                    raise RollbackError(f"Rollback failed ({error}); automatic recovery failed ({recovery}). "
+                    raise RollbackError(f"{action} failed ({error}); automatic recovery failed ({recovery}). "
                                         f"Use the backup at {backup}.") from recovery
-                raise RollbackError(f"Rollback failed ({error}); the original installation was restored. "
+                raise RollbackError(f"{action} failed ({error}); the original installation was restored. "
                                     f"Backup: {backup}") from error
         return backup
