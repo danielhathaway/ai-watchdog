@@ -481,6 +481,30 @@ python3 -B -m watchdog off-host sender-status --directory .watchdog
 
 The JSON output includes the last sender attempt and last acknowledged delivery as Unix timestamps, a sanitized failure reason that clears on successful delivery, and the count and age of retained pending high- and critical-severity events. The backlog includes events awaiting their first send and is relative to the destination last used to prepare a batch. An empty backlog has a `null` age. The command reads the monitor database in read-only mode.
 
+### Back up and recover the off-host collector
+
+Take a consistent SQLite snapshot while the collector serves requests. Run from the installed application directory as the collector account. The example uses the shipped system collector. For a user service, run directly as its owner and pass its state path with `--directory`.
+
+```sh
+sudo install -d -m 0700 -o ai-watchdog -g ai-watchdog /var/lib/ai-watchdog-collector-backups
+sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host backup-collector \
+    --backup-directory /var/lib/ai-watchdog-collector-backups/snapshot-01
+sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host verify-collector-backup \
+    --backup-directory /var/lib/ai-watchdog-collector-backups/snapshot-01
+```
+
+Choose a new directory for each snapshot. Keep both files private and retain a copy away from the collector host. Verification checks the SHA-256 checksum, SQLite integrity, and required Watchdog tables. Use backups from a trusted source. The snapshot includes received events, alert history, enrollment metadata, and replay state. Keep the collector settings, TLS material, and endpoint credentials in your secure configuration backup.
+
+On a replacement collector, provision the settings and credentials, then restore into an empty private state directory before starting the service. Use the same sender destination identity (host, port, and endpoint name) to preserve the sender's existing enrollment and queue.
+
+```sh
+sudo install -d -m 0700 -o ai-watchdog -g ai-watchdog /var/lib/ai-watchdog-collector
+sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host restore-collector \
+    --backup-directory /var/lib/ai-watchdog-collector-backups/snapshot-01
+```
+
+Restore verifies the snapshot again before publishing the database. It refuses an active collector or a destination with an existing database. After startup, check `off-host status` for a fresh heartbeat and `off-host sender-status` on the endpoint for an empty queue. Recovery restores history as of the snapshot. Events the original collector acknowledged after that point may be missing because the sender has already marked them delivered.
+
 ### Move a runtime telemetry canary to persistent services
 
 Stage the shipped collector unit on the desktop and use the installed Watchdog package on the Pi. Keep the existing collector bind address, port, endpoint name, and credential pair during the cutover. The sender uses the collector host, port, and endpoint name to identify its saved enrollment. The same identity preserves the Pi's history choice and delivery queue. Keep the desktop sender timer inactive.
@@ -558,6 +582,12 @@ Use `--persistent-cutover` to rehearse a move from runtime directories to the sh
 
 ```sh
 python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img --persistent-cutover
+```
+
+Use `--collector-recovery` to take and verify an online snapshot, then restore it into a fresh collector state directory in the disposable collector VM. The test checks prior events and alerts, replay state, preserved `new-only` enrollment, a fresh heartbeat, and delivery without duplicates.
+
+```sh
+python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img --collector-recovery
 ```
 
 To check real Ethernet delivery from a Raspberry Pi, run the smoke test on the collector machine with the Pi's trusted SSH alias and the collector machine's IPv4 address on that link. The collector machine needs Python, OpenSSH, OpenSSL, and `tar`. The Pi needs Python, `tar`, and a regular SSH account. Both clocks must be synchronized.

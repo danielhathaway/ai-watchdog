@@ -130,6 +130,13 @@ def main():
     migration = collection.add_parser("migrate-collector", help="Verify and copy stopped collector state to a new directory")
     migration.add_argument("--from-directory", type=Path, required=True)
     migration.add_argument("--directory", type=Path, default=collector_state)
+    snapshot = collection.add_parser("backup-collector", help="Take a verified snapshot of a running collector")
+    verification = collection.add_parser("verify-collector-backup", help="Check a collector backup")
+    restore = collection.add_parser("restore-collector", help="Restore a verified backup to an empty collector")
+    for command in (snapshot, verification, restore):
+        command.add_argument("--backup-directory", type=Path, required=True)
+    for command in (snapshot, restore):
+        command.add_argument("--directory", type=Path, default=collector_state)
     actions.add_parser("recover", help="Restore interfaces and clear containment while the responder is stopped")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
