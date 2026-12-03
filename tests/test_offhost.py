@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from watchdog import collector, offhost, store
+from watchdog import collector, collector_backup_job, offhost, store
 from watchdog.common import BOOT_ID, uptime, write_json
 
 NOW = 1_800_000_000
@@ -85,6 +85,35 @@ class OffHostTests(unittest.TestCase):
         self.assertEqual(1, len(collector.status(copied, 10)["events"]))
         with self.assertRaisesRegex(ValueError, "already has collector database"):
             collector.migrate(self.root, destination)
+
+    def test_scheduled_collector_backup_retains_last_good_snapshot_on_failure(self):
+        self.database.chmod(0o600)
+        root = self.root / "scheduled"
+        root.mkdir(mode=0o700)
+        first = collector_backup_job.run(self.root, root, keep=1)
+        good = collector_backup_job.status(root)
+        self.assertIsNone(good["last_error"])
+        unrelated = root / "unrelated"
+        unrelated.write_text("keep")
+        linked = root / ("collector-" + "9" * 20 + "-" + "a" * 16)
+        linked.symlink_to(first, target_is_directory=True)
+
+        with patch.object(collector, "verify_collector_backup", side_effect=ValueError("Invalid snapshot")):
+            with self.assertRaisesRegex(ValueError, "Invalid snapshot"):
+                collector_backup_job.run(self.root, root, keep=1)
+        failed = collector_backup_job.status(root)
+        self.assertEqual(failed["last_success_at"], good["last_success_at"])
+        self.assertEqual(failed["last_snapshot"], first.name)
+        self.assertEqual(failed["last_error"], "Invalid snapshot")
+        collector.verify_collector_backup(first)
+
+        second = collector_backup_job.run(self.root, root, keep=1)
+        self.assertFalse(first.exists())
+        self.assertEqual(unrelated.read_text(), "keep")
+        self.assertTrue(linked.is_symlink())
+        self.assertIsNone(collector_backup_job.status(root)["last_error"])
+        self.assertEqual(collector_backup_job.status(root)["last_snapshot"], second.name)
+        collector.verify_collector_backup(second)
 
     def test_online_collector_backup_restores_committed_wal_and_rejects_corruption(self):
         self.database.chmod(0o600)

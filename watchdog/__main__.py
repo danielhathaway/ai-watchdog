@@ -133,9 +133,12 @@ def main():
     snapshot = collection.add_parser("backup-collector", help="Take a verified snapshot of a running collector")
     verification = collection.add_parser("verify-collector-backup", help="Check a collector backup")
     restore = collection.add_parser("restore-collector", help="Restore a verified backup to an empty collector")
-    for command in (snapshot, verification, restore):
+    scheduled = collection.add_parser("run-collector-backup", help="Create, verify, and rotate scheduled collector snapshots")
+    scheduled.add_argument("--keep", type=int, default=7, help="Number of verified snapshots to retain")
+    backup_status = collection.add_parser("collector-backup-status", help="Read the last scheduled collector backup result")
+    for command in (snapshot, verification, restore, scheduled, backup_status):
         command.add_argument("--backup-directory", type=Path, required=True)
-    for command in (snapshot, restore):
+    for command in (snapshot, restore, scheduled):
         command.add_argument("--directory", type=Path, default=collector_state)
     actions.add_parser("recover", help="Restore interfaces and clear containment while the responder is stopped")
     args = parser.parse_args()

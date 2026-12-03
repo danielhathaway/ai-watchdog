@@ -3,7 +3,7 @@ import json
 import os
 import sqlite3
 
-from . import collector, offhost as telemetry
+from . import collector, collector_backup_job, offhost as telemetry
 from .common import MONITOR_RUNTIME, configuration
 from .rollback import RollbackError
 
@@ -25,6 +25,13 @@ def run(args, parser, *, monitor_state):
         if args.operation == "restore-collector":
             collector.restore_collector(args.backup_directory.absolute(), args.directory.absolute())
             print("Collector backup verified and restored.")
+            return
+        if args.operation == "run-collector-backup":
+            snapshot = collector_backup_job.run(args.directory.absolute(), args.backup_directory.absolute(), args.keep)
+            print(f"Collector backup verified: {snapshot}")
+            return
+        if args.operation == "collector-backup-status":
+            print(json.dumps(collector_backup_job.status(args.backup_directory.absolute()), indent=2))
             return
         if args.operation == "serve":
             args.directory.mkdir(mode=0o700, parents=True, exist_ok=True)

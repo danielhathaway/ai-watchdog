@@ -20,10 +20,13 @@ ENDPOINT_IP = "192.168.247.20"
 ENDPOINT = "endpoint-vm"
 COLLECTOR = "ai-watchdog-collector.service"
 USER_COLLECTOR = "ai-watchdog-observe-collector.service"
+USER_BACKUP = "ai-watchdog-observe-collector-backup.service"
+USER_BACKUP_TIMER = "ai-watchdog-observe-collector-backup.timer"
 USER_SENDER_TIMER = "ai-watchdog-observe-offhost-sender.timer"
 DESKTOP_APP = "/home/ubuntu/watchdog-source"
 DESKTOP_SETTINGS = f"{DESKTOP_APP}/.watchdog"
 DESKTOP_COLLECTOR_STATE = "/home/ubuntu/.local/state/ai-watchdog-collector"
+DESKTOP_BACKUPS = "/home/ubuntu/.local/state/ai-watchdog-collector-scheduled-backups"
 MONITOR = "ai-watchdog.service"
 SENDER = "ai-watchdog-offhost-sender.service"
 TIMER = "ai-watchdog-offhost-sender.timer"
@@ -399,6 +402,73 @@ def tls_ready(endpoint, settings_dir):
     )
 
 
+def desktop_backup_status(collector):
+    return json.loads(collector.ssh(f"cd {DESKTOP_APP} && python3 -B -m watchdog off-host "
+                                    f"collector-backup-status --backup-directory {DESKTOP_BACKUPS}"))
+
+
+def arm_desktop_backup_catchup(collector):
+    assert collector.ssh(f"systemctl --user is-enabled {USER_BACKUP_TIMER} || :") == "linked"
+    assert collector.ssh(f"systemctl --user is-active {USER_BACKUP_TIMER} || :") == "inactive"
+    invocation = collector.ssh(f"systemctl --user show {USER_COLLECTOR} -p InvocationID --value")
+    collector.ssh(f"systemctl --user start {USER_BACKUP}")
+    first = desktop_backup_status(collector)
+    assert first["last_snapshot"] and first["last_error"] is None
+
+    dropin = f"~/.config/systemd/user/{USER_BACKUP}.d"
+    collector.ssh(f"mkdir -p {dropin}")
+    backup_command = "/usr/bin/python3 -B -m watchdog off-host run-collector-backup"
+
+    def override_source(source):
+        override = (f"[Service]\nExecStart=\nExecStart={backup_command} --directory {source} "
+                    f"--backup-directory {DESKTOP_BACKUPS} --keep 1\n")
+        collector.ssh(f"cat > {dropin}/test.conf && systemctl --user daemon-reload", override.encode())
+
+    override_source("/nonexistent-collector")
+    collector.ssh(f"if systemctl --user start {USER_BACKUP}; then exit 1; fi")
+    assert collector.ssh(f"systemctl --user show {USER_BACKUP} -p Result --value") == "exit-code"
+    failed = desktop_backup_status(collector)
+    assert failed["last_error"] and failed["last_success_at"] == first["last_success_at"]
+    assert failed["last_snapshot"] == first["last_snapshot"]
+    collector.ssh(f"cd {DESKTOP_APP} && python3 -B -m watchdog off-host verify-collector-backup "
+                  f"--backup-directory {DESKTOP_BACKUPS}/{shlex.quote(first['last_snapshot'])}")
+    override_source(DESKTOP_COLLECTOR_STATE)
+    assert collector.ssh(f"systemctl --user show {USER_COLLECTOR} -p InvocationID --value") == invocation
+    # Seed a missed daily run, then let the installed persistent timer activate at boot.
+    collector.ssh(f"systemctl --user enable {USER_BACKUP_TIMER} && "
+                  f"mkdir -p ~/.local/share/systemd/timers && "
+                  f"touch -d '2 days ago' ~/.local/share/systemd/timers/stamp-{USER_BACKUP_TIMER}")
+    assert collector.ssh(f"systemctl --user show {USER_BACKUP_TIMER} -p Persistent --value") == "yes"
+    print("The installed backup service verified an online snapshot and reported a failed run without rotating it.",
+          flush=True)
+    return first["last_snapshot"]
+
+
+def verify_desktop_backup_catchup(collector, first, saved, enrollment_at):
+    def catchup():
+        status = desktop_backup_status(collector)
+        if (status["last_snapshot"] != first and status["last_error"] is None
+                and collector.ssh(f"systemctl --user is-active {USER_BACKUP} || :") == "inactive"):
+            return status
+
+    status = wait_for("persistent backup timer catching up after reboot", catchup, 120)
+    backup = f"{DESKTOP_BACKUPS}/{shlex.quote(status['last_snapshot'])}"
+    collector.ssh(f"systemctl --user is-active --quiet {USER_BACKUP_TIMER} && "
+                  f"test ! -e {DESKTOP_BACKUPS}/{shlex.quote(first)} && "
+                  f"test $(find {DESKTOP_BACKUPS} -mindepth 1 -maxdepth 1 -type d -name 'collector-*' | wc -l) -eq 1")
+    command = f"cd {DESKTOP_APP} && python3 -B -m watchdog off-host"
+    restored = collector.ssh(f"{command} verify-collector-backup --backup-directory {backup} >/dev/null && "
+                             f"restore=$(mktemp -d) && python3 -B -m watchdog off-host restore-collector "
+                             f'--directory "$restore" --backup-directory {backup} >/dev/null && '
+                             'python3 -B -m watchdog off-host status --directory "$restore"')
+    state = json.loads(restored)
+    host, = state["endpoints"]
+    assert host["enrolled_at"] == enrollment_at
+    assert matching(state, "events", HIGH) == [saved]
+    print("The timer caught up after reboot, rotated the prior backup, and restored collector history in isolation.",
+          flush=True)
+
+
 def verify_desktop_collector(collector, endpoint, collector_boot):
     def preview():
         return json.loads(endpoint.ssh(f"cd {APP} && sudo -u ai-watchdog python3 -B -m watchdog off-host "
@@ -421,6 +491,7 @@ def verify_desktop_collector(collector, endpoint, collector_boot):
                          f"{DESKTOP_COLLECTOR_STATE}/telemetry.sqlite3") == "700:ubuntu\n600:ubuntu"
     print("The installed desktop user service accepted telemetry and stored it privately.", flush=True)
 
+    first_backup = arm_desktop_backup_catchup(collector)
     endpoint.ssh(f"sudo systemctl stop {TIMER} {SENDER}")
     collector.ssh("sudo systemd-run --quiet --on-active=3s /usr/bin/systemctl reboot")
     wait_for("desktop guest listener going offline", lambda: not tls_ready(endpoint, CONFIG), 75)
@@ -442,6 +513,7 @@ def verify_desktop_collector(collector, endpoint, collector_boot):
     assert current["enrolled_at"] == original["enrolled_at"]
     assert current["last_heartbeat"] > original["last_heartbeat"]
     assert matching(after, "events", HIGH) == [saved]
+    verify_desktop_backup_catchup(collector, first_backup, saved, original["enrolled_at"])
     print("The desktop collector started before login and retained history. A fresh heartbeat arrived, "
           "the queued event arrived once, and the desktop sender stayed inactive.", flush=True)
 
