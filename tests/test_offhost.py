@@ -86,6 +86,47 @@ class OffHostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already has collector database"):
             collector.migrate(self.root, destination)
 
+    def test_online_collector_backup_restores_committed_wal_and_rejects_corruption(self):
+        self.database.chmod(0o600)
+        report = packet(NOW + 20, events=[EVENT])
+        backup = self.root / "snapshot"
+        restored = self.root / "restored"
+        restored.mkdir(mode=0o700)
+        with offhost.exclusive(self.root, "collector.lock"), store.connect(self.database) as writer:
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            self.assertTrue(collector.receive(self.database, "a", report, NOW + 20))
+            collector.check_silence(self.database, NOW + 60, 30)
+            before = collector.status(self.database, 10)
+            writer.execute("UPDATE endpoints SET enrolled_at=0")
+            self.assertTrue(self.database.with_suffix(".sqlite3-wal").is_file())
+            collector.backup_collector(self.root, backup)
+            with self.assertRaises(FileExistsError):
+                collector.backup_collector(self.root, backup)
+            writer.rollback()
+
+        collector.verify_collector_backup(backup)
+        with offhost.exclusive(restored, "collector.lock"):
+            with self.assertRaisesRegex(ValueError, "already uses"):
+                collector.restore_collector(backup, restored)
+        collector.restore_collector(backup, restored)
+        database = restored / collector.STATE_NAME
+        self.assertEqual(before, collector.status(database, 10))
+        self.assertFalse(collector.receive(database, "a", report, NOW + 61))
+        self.assertTrue(collector.receive(database, "a", packet(NOW + 62, events=[EVENT]), NOW + 62))
+        self.assertEqual(len(collector.status(database, 10)["events"]), 1)
+        with self.assertRaisesRegex(ValueError, "already has collector database"):
+            collector.restore_collector(backup, restored)
+
+        with (backup / collector.STATE_NAME).open("ab") as snapshot:
+            snapshot.write(b"corruption")
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            collector.verify_collector_backup(backup)
+        rejected = self.root / "rejected"
+        rejected.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            collector.restore_collector(backup, rejected)
+        self.assertFalse((rejected / collector.STATE_NAME).exists())
+
     def test_payload_rejects_expired_malformed_or_low_severity_evidence(self):
         for report in (packet(NOW - 121), packet(NOW + 31), packet(NOW, boot=None),
                        packet(NOW, events=[EVENT, EVENT]), packet(NOW, events=[{**EVENT, "severity": "medium"}]),

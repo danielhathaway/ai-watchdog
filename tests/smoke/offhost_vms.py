@@ -26,7 +26,8 @@ SILENCE_SECONDS = 65  # Leave room for the installed timer's 30-second cadence.
 HIGH = "Two-host high-severity fixture"
 MEDIUM = "Two-host medium-severity fixture"
 CRITICAL = "Two-host critical fixture queued during outage"
-RETAINED = "Cutover fixture retained before new-only enrollment"
+RETAINED = "Off-host fixture retained before new-only enrollment"
+RECOVERY_QUEUED = "Two-host critical fixture queued during collector recovery"
 CUTOVER = "/run/watchdog-offhost-cutover"
 COLLECTOR_STATE = "/var/lib/ai-watchdog-collector"
 
@@ -258,6 +259,89 @@ def verify_outage(collector, endpoint):
     print("Collector recorded recovery and accepted the queued critical event exactly once.", flush=True)
 
 
+def retry_export(endpoint, event_id):
+    # Retry an acknowledged event using its existing export ID.
+    replay = """
+from pathlib import Path
+import sys
+from watchdog import store
+with store.connect(Path('/var/lib/ai-watchdog/monitor.sqlite3')) as db:
+    result = db.execute('UPDATE offhost_delivery SET delivered=0 WHERE export_id=? AND delivered=1', (sys.argv[1],))
+    assert result.rowcount == 1
+"""
+    endpoint.ssh(f"cd {APP} && sudo -u ai-watchdog python3 -B - {shlex.quote(event_id)}", replay.encode())
+
+
+def verify_collector_recovery(collector, endpoint):
+    def preview():
+        return json.loads(endpoint.ssh(f"cd {APP} && sudo -u ai-watchdog python3 -B -m watchdog off-host "
+                                       f"enrollment-preview --settings {CONFIG}/off-host-sender.json"))
+
+    def snapshot():
+        return json.loads(collector.ssh(f"cd {APP} && sudo -u ai-watchdog python3 -B -m watchdog off-host status"))
+
+    def replay_watermark():
+        read = """
+from pathlib import Path
+from watchdog import collector, store
+with store.connect(Path('/var/lib/ai-watchdog-collector') / collector.STATE_NAME, read_only=True) as db:
+    print(db.execute('SELECT last_sent FROM endpoints').fetchone()[0])
+"""
+        return int(collector.ssh(f"cd {APP} && sudo -u ai-watchdog python3 -B -", read.encode()))
+
+    wait_for("initial new-only enrollment", lambda: not preview()["enrollment_required"], 75)
+    event(endpoint, "high", HIGH)
+    verify_outage(collector, endpoint)
+    wait_for("outage delivery acknowledgment", lambda: preview()["pending_events"] == 0, 30)
+    endpoint.ssh(f"sudo systemctl stop {TIMER} {SENDER}")
+    before = snapshot()
+    watermark = replay_watermark()
+    assert not matching(before, "events", RETAINED)
+    saved, = matching(before, "events", HIGH)
+    host, = before["endpoints"]
+
+    backup_root = "/var/lib/watchdog-smoke-backups"
+    backup = f"{backup_root}/snapshot"
+    command = f"cd {APP} && sudo -u ai-watchdog python3 -B -m watchdog off-host"
+    collector.ssh(f"sudo install -d -m 0700 -o ai-watchdog -g ai-watchdog {backup_root}")
+    service_identity = f"systemctl show {COLLECTOR} -p MainPID -p InvocationID"
+    pid = collector.ssh(f"systemctl is-active --quiet {COLLECTOR} && {service_identity}")
+    collector.ssh(f"{command} backup-collector --backup-directory {backup}")
+    collector.ssh(f"{command} verify-collector-backup --backup-directory {backup}")
+    assert collector.ssh(f"systemctl is-active --quiet {COLLECTOR} && {service_identity}") == pid
+    print("Verified a snapshot while the collector service stayed online.", flush=True)
+
+    collector.ssh(f"sudo systemctl stop {COLLECTOR} && "
+                  f"sudo mv {COLLECTOR_STATE} {backup_root}/original && "
+                  f"sudo install -d -m 0700 -o ai-watchdog -g ai-watchdog {COLLECTOR_STATE}")
+    collector.ssh(f"{command} restore-collector --backup-directory {backup}")
+    assert snapshot() == before and replay_watermark() == watermark
+    enrollment = preview()
+    assert enrollment["history"] == "new-only" and not enrollment["enrollment_required"]
+    event(endpoint, "critical", RECOVERY_QUEUED)
+    retry_export(endpoint, saved["event_id"])
+    assert preview()["pending_events"] == 2
+    collector.ssh(f"sudo systemctl start {COLLECTOR}")
+    endpoint.ssh(f"sudo systemctl start {TIMER}")
+
+    def recovered():
+        state = snapshot()
+        current, = state["endpoints"]
+        if (current["status"] == "reporting" and current["last_heartbeat"] > host["last_heartbeat"]
+                and preview()["pending_events"] == 0):
+            return state, current
+
+    state, current = wait_for("fresh heartbeat and restored collector queue", recovered, 75)
+    assert current["enrolled_at"] == host["enrolled_at"]
+    assert matching(state, "events", HIGH) == [saved]
+    assert len(matching(state, "events", RECOVERY_QUEUED)) == 1
+    assert not matching(state, "events", RETAINED)
+    assert all(alert in state["alerts"] for alert in before["alerts"])
+    assert collector.ssh(f"systemctl show {TIMER} -p ActiveState --value") == "inactive"
+    print("Restored event and alert history, enrollment, and replay state. A fresh heartbeat arrived, "
+          "the queue drained, and the retried event retained one stored copy.", flush=True)
+
+
 def prepare_cutover(collector, endpoint):
     for guest, group in ((collector, "ubuntu"), (endpoint, "ai-watchdog")):
         guest.ssh(f"sudo install -d -m 0750 -o root -g {group} {CUTOVER}")
@@ -333,16 +417,7 @@ def verify_cutover(collector, endpoint, collector_boot, endpoint_boot):
                   f"sudo rm /run/systemd/system/{unit}.d/90-cutover.conf && sudo systemctl daemon-reload")
     assert not preview(f"{CONFIG}/off-host-sender.json")["enrollment_required"]
     event(endpoint, "critical", CRITICAL)
-    # Retry an already acknowledged export using its existing ID after reboot.
-    replay = """
-from pathlib import Path
-import sys
-from watchdog import store
-with store.connect(Path('/var/lib/ai-watchdog/monitor.sqlite3')) as db:
-    result = db.execute('UPDATE offhost_delivery SET delivered=0 WHERE export_id=? AND delivered=1', (sys.argv[1],))
-    assert result.rowcount == 1
-"""
-    endpoint.ssh(f"cd {APP} && sudo -u ai-watchdog python3 -B - {shlex.quote(saved['event_id'])}", replay.encode())
+    retry_export(endpoint, saved["event_id"])
     collector.ssh(f"sudo systemctl enable {COLLECTOR}")
     endpoint.ssh(f"sudo systemctl enable {MONITOR} {TIMER}")
     for guest in (collector, endpoint):
@@ -372,7 +447,8 @@ with store.connect(Path('/var/lib/ai-watchdog/monitor.sqlite3')) as db:
           "and deduplicated the prior export.", flush=True)
 
 
-def smoke(image, work, *, persistent_cutover=False):
+def smoke(image, work, *, persistent_cutover=False, collector_recovery=False):
+    new_only = persistent_cutover or collector_recovery
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", work / "guest-key"], check=True)
     source = subprocess.check_output(
         ["tar", "--exclude=__pycache__", "-czf", "-", "-C", REPO, "LICENSE", "deploy", "watchdog"]
@@ -409,7 +485,7 @@ def smoke(image, work, *, persistent_cutover=False):
             }).encode(), directory=settings_dir)
             endpoint.put("off-host-sender.json", json.dumps({
                 "endpoint": ENDPOINT, "url": f"https://{COLLECTOR_IP}:9443", "key_file": "peer.key",
-                "ca_file": "certificate.pem", "history": "new-only" if persistent_cutover else "backfill",
+                "ca_file": "certificate.pem", "history": "new-only" if new_only else "backfill",
             }).encode(), directory=settings_dir)
             if persistent_cutover:
                 collector.ssh(f"sudo chown ubuntu:ubuntu {CUTOVER}/off-host-collector.json {CUTOVER}/certificate.pem "
@@ -417,7 +493,7 @@ def smoke(image, work, *, persistent_cutover=False):
 
             endpoint.ssh(f"sudo systemctl start {MONITOR}")
             wait_for("endpoint monitor heartbeat", lambda: heartbeat(endpoint, required=False), 45)
-            event(endpoint, "high", RETAINED if persistent_cutover else HIGH)
+            event(endpoint, "high", RETAINED if new_only else HIGH)
             event(endpoint, "medium", MEDIUM)
             collector.ssh(f"sudo systemctl start {COLLECTOR}")
             wait_for("collector TLS listener", lambda: endpoint.ssh(
@@ -427,6 +503,8 @@ def smoke(image, work, *, persistent_cutover=False):
             endpoint.ssh(f"sudo systemctl start {TIMER}")
             if persistent_cutover:
                 verify_cutover(collector, endpoint, collector_boot, endpoint_boot)
+            elif collector_recovery:
+                verify_collector_recovery(collector, endpoint)
             else:
                 verify_outage(collector, endpoint)
         except Exception:
@@ -438,12 +516,19 @@ def smoke(image, work, *, persistent_cutover=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path, help="Verified Ubuntu 24.04 cloud image")
-    parser.add_argument("--persistent-cutover", action="store_true", help="Verify persistent migration and reboot both guests")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--persistent-cutover", action="store_true", help="Verify persistent migration and reboot both guests")
+    scenario.add_argument("--collector-recovery", action="store_true", help="Verify online backup and recovery to a fresh collector")
     args = parser.parse_args()
     image = args.image.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="watchdog-offhost-") as directory:
-        smoke(image, Path(directory), persistent_cutover=args.persistent_cutover)
-    print("WATCHDOG_OFFHOST_CUTOVER_PASS" if args.persistent_cutover else "WATCHDOG_OFFHOST_TWO_HOST_PASS")
+        smoke(image, Path(directory), persistent_cutover=args.persistent_cutover, collector_recovery=args.collector_recovery)
+    if args.persistent_cutover:
+        print("WATCHDOG_OFFHOST_CUTOVER_PASS")
+    elif args.collector_recovery:
+        print("WATCHDOG_OFFHOST_COLLECTOR_RECOVERY_PASS")
+    else:
+        print("WATCHDOG_OFFHOST_TWO_HOST_PASS")
 
 
 if __name__ == "__main__":

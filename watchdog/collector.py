@@ -2,6 +2,7 @@
 
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -12,14 +13,15 @@ import ssl
 import stat
 import tempfile
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from . import notifications, offhost, store
+from . import backups, notifications, offhost, store
 from .backup_job import private_file
-from .rollback import backup_database, trusted_directory
+from .common import write_json
+from .rollback import backup_database, copy_regular, trusted_directory
 
 STATE_NAME = "telemetry.sqlite3"
 CHECK_SECONDS = 5
@@ -153,39 +155,134 @@ def migration_owner(directory):
     return info.st_uid, info.st_gid
 
 
-def migrate(source, destination):
-    source_owner, destination_owner = migration_owner(source), migration_owner(destination)
-    original = source / STATE_NAME
+def database_file(path, owner):
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != owner or metadata.st_mode & 0o077:
+        raise ValueError("Use an existing private collector database owned by its directory owner")
+
+
+def sync_path(path, flags=0):
+    fd = os.open(path, os.O_RDONLY | flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def install_database(destination):
+    destination_owner = migration_owner(destination)
     installed = destination / STATE_NAME
-    if source.resolve() == destination.resolve():
-        raise ValueError("Use a separate destination directory")
     work_parent = destination
     if os.geteuid() == 0 and destination_owner[0] != 0:
         work_parent = destination.parent
         trusted_directory(work_parent)
-    with offhost.exclusive(source, "collector.lock", owner=source_owner), \
-         offhost.exclusive(destination, "collector.lock", owner=destination_owner):
+    with offhost.exclusive(destination, "collector.lock", owner=destination_owner):
         if any(os.path.lexists(str(installed) + suffix) for suffix in ("", "-wal", "-shm", "-journal")):
             raise ValueError("The destination already has collector database files")
-        metadata = original.lstat()
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != source_owner[0] or metadata.st_mode & 0o077:
-            raise ValueError("Use an existing private collector database owned by the source account")
-        with tempfile.TemporaryDirectory(dir=work_parent, prefix=".collector-migration-") as work:
+        with tempfile.TemporaryDirectory(dir=work_parent, prefix=".collector-state-") as work:
             staged = Path(work) / STATE_NAME
-            # Copy the stopped database and its WAL under the service lock. SQLite then
-            # consolidates the committed records and verifies the portable snapshot.
-            backup_database(original, staged)
-            with closing(sqlite3.connect(staged.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-                for table in ("endpoints", "received_events", "events", "email_outbox"):
-                    db.execute(f"SELECT 1 FROM {table} LIMIT 1")
+            yield staged
             if os.geteuid() == 0:
                 os.chown(staged, *destination_owner)
+            sync_path(staged)
             os.link(staged, installed, follow_symlinks=False)
-            fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            sync_path(destination, os.O_DIRECTORY)
+
+
+def verify_collector_tables(path):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        for table in ("endpoints", "received_events", "events", "email_outbox"):
+            db.execute(f"SELECT 1 FROM {table} LIMIT 1")
+
+
+def migrate(source, destination):
+    source_owner = migration_owner(source)
+    if source.resolve() == destination.resolve():
+        raise ValueError("Use a separate destination directory")
+    original = source / STATE_NAME
+    with offhost.exclusive(source, "collector.lock", owner=source_owner), install_database(destination) as staged:
+        database_file(original, source_owner[0])
+        # Copy the stopped database and its WAL under the service lock.
+        backup_database(original, staged)
+        verify_collector_tables(staged)
+
+
+def verify_snapshot(database, expected):
+    if backups.checksum(database) != expected:
+        raise ValueError("Collector backup checksum mismatch")
+    backups.verify_database(database)
+    verify_collector_tables(database)
+
+
+def backup_collector(source, destination):
+    backups.private_directory(source)
+    original = source / STATE_NAME
+    database_file(original, os.geteuid())
+    deadline = time.monotonic() + 60
+
+    def check_deadline(_status, _remaining, _total):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Timed out taking a consistent collector snapshot")
+
+    destination.mkdir(mode=0o700)
+    snapshot = destination / STATE_NAME
+    manifest = destination / backups.MANIFEST
+    try:
+        with tempfile.TemporaryDirectory(dir=destination) as work:
+            staged = Path(work) / STATE_NAME
+            staged.touch(mode=0o600, exist_ok=False)
+            # SQLite reads a consistent view of the live database, including committed WAL pages.
+            with store.connect(original, read_only=True) as live, closing(sqlite3.connect(staged)) as copy:
+                live.backup(copy, pages=256, progress=check_deadline, sleep=0.05)
+                copy.execute("PRAGMA journal_mode=DELETE")
+            backups.verify_database(staged)
+            verify_collector_tables(staged)
+            sync_path(staged)
+            os.link(staged, snapshot, follow_symlinks=False)
+        write_json(manifest, {"version": 1, "kind": "off-host-collector", "at": time.time(),
+                              "database": backups.checksum(snapshot)})
+        sync_path(destination, os.O_DIRECTORY)
+        sync_path(destination.parent, os.O_DIRECTORY)
+    except (OSError, ValueError, sqlite3.Error, KeyboardInterrupt):
+        manifest.unlink(missing_ok=True)
+        snapshot.unlink(missing_ok=True)
+        destination.rmdir()
+        raise
+
+
+def collector_backup_manifest(directory):
+    backups.private_directory(directory)
+    with private_file(directory / backups.MANIFEST) as stream:
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("Collector backup manifest is too large")
+    manifest = json.loads(raw)
+    if (not isinstance(manifest, dict) or type(manifest.get("version")) is not int or manifest["version"] != 1
+            or manifest.get("kind") != "off-host-collector"):
+        raise ValueError("Unsupported or malformed collector backup manifest")
+    entry = manifest.get("database")
+    if (not isinstance(entry, dict) or set(entry) != {"bytes", "sha256"} or type(entry["bytes"]) is not int
+            or entry["bytes"] < 1 or not isinstance(entry["sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+        raise ValueError("Collector backup manifest is missing a valid database checksum")
+    return entry
+
+
+def verify_collector_backup(directory):
+    expected = collector_backup_manifest(directory)
+    database = directory / STATE_NAME
+    database_file(database, os.geteuid())
+    verify_snapshot(database, expected)
+
+
+def restore_collector(source, destination):
+    expected = collector_backup_manifest(source)
+    with install_database(destination) as staged:
+        metadata = copy_regular(source / STATE_NAME, staged)
+        if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            raise ValueError("Use a private collector backup database owned by this account")
+        verify_snapshot(staged, expected)
 
 
 class Handler(BaseHTTPRequestHandler):

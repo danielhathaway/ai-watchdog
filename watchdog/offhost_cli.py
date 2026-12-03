@@ -14,6 +14,18 @@ def run(args, parser, *, monitor_state):
             collector.migrate(args.from_directory.absolute(), args.directory.absolute())
             print("Collector database copied and verified.")
             return
+        if args.operation == "backup-collector":
+            collector.backup_collector(args.directory.absolute(), args.backup_directory.absolute())
+            print("Collector backup created and verified.")
+            return
+        if args.operation == "verify-collector-backup":
+            collector.verify_collector_backup(args.backup_directory.absolute())
+            print("Collector backup verified.")
+            return
+        if args.operation == "restore-collector":
+            collector.restore_collector(args.backup_directory.absolute(), args.directory.absolute())
+            print("Collector backup verified and restored.")
+            return
         if args.operation == "serve":
             args.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         metadata = args.directory.stat()
