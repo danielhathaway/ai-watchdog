@@ -66,6 +66,26 @@ class OffHostTests(unittest.TestCase):
         collector.check_silence(self.database, NOW + 40, 30)
         self.assertEqual(1, collector.status(self.database, 10)["pending_alert_emails"])
 
+    def test_collector_migration_preserves_history_and_replay_state(self):
+        self.database.chmod(0o600)
+        destination = self.root / "persistent"
+        destination.mkdir(mode=0o700)
+        report = packet(NOW, events=[EVENT])
+        self.assertTrue(collector.receive(self.database, "a", report, NOW))
+        collector.check_silence(self.database, NOW + 40, 30)
+        with offhost.exclusive(self.root, "collector.lock"):
+            with self.assertRaisesRegex(ValueError, "already uses this state"):
+                collector.migrate(self.root, destination)
+
+        collector.migrate(self.root, destination)
+        copied = destination / collector.STATE_NAME
+        self.assertEqual(collector.status(self.database, 10), collector.status(copied, 10))
+        self.assertFalse(collector.receive(copied, "a", report, NOW + 41))
+        self.assertTrue(collector.receive(copied, "a", packet(NOW + 42, events=[EVENT]), NOW + 42))
+        self.assertEqual(1, len(collector.status(copied, 10)["events"]))
+        with self.assertRaisesRegex(ValueError, "already has collector database"):
+            collector.migrate(self.root, destination)
+
     def test_payload_rejects_expired_malformed_or_low_severity_evidence(self):
         for report in (packet(NOW - 121), packet(NOW + 31), packet(NOW, boot=None),
                        packet(NOW, events=[EVENT, EVENT]), packet(NOW, events=[{**EVENT, "severity": "medium"}]),

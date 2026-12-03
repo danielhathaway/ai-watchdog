@@ -481,6 +481,24 @@ python3 -B -m watchdog off-host sender-status --directory .watchdog
 
 The JSON output includes the last sender attempt and last acknowledged delivery as Unix timestamps, a sanitized failure reason that clears on successful delivery, and the count and age of retained pending high- and critical-severity events. The backlog includes events awaiting their first send and is relative to the destination last used to prepare a batch. An empty backlog has a `null` age. The command reads the monitor database in read-only mode.
 
+### Move a runtime telemetry canary to persistent services
+
+Stage the shipped collector unit on the desktop and use the installed Watchdog package on the Pi. Keep the existing collector bind address, port, endpoint name, and credential pair during the cutover. The sender uses the collector host, port, and endpoint name to identify its saved enrollment. The same identity preserves the Pi's history choice and delivery queue. Keep the desktop sender timer inactive.
+
+1. Copy the collector settings, TLS certificate and private key, and endpoint key from the runtime setup to `/etc/ai-watchdog` on the desktop. Copy the Pi sender settings, trusted certificate, and endpoint key to `/etc/ai-watchdog` on the Pi. Use service-account ownership and mode `0600`, and update any paths that referred to `/run`. Use `off-host enrollment-preview` on the Pi with the persistent settings and confirm `enrollment_required` is `false`.
+2. Stop the Pi sender timer and wait for its oneshot service to finish. Stop the runtime desktop collector. Create the private persistent state directory and migrate the stopped collector database with the following commands from the current checkout on the desktop. Use the directory that contains the existing `telemetry.sqlite3`.
+
+   ```sh
+   sudo install -d -m 0700 -o ai-watchdog -g ai-watchdog /var/lib/ai-watchdog-collector
+   sudo /usr/bin/python3 -B -m watchdog off-host migrate-collector \
+       --from-directory "$XDG_RUNTIME_DIR/ai-watchdog-telemetry-canary/state"
+   ```
+
+   The migration verifies a SQLite snapshot and copies the received events, alert history, enrollment timestamps, and replay state. It refuses a running collector or an existing destination database. The source database remains available for rollback during this boot.
+
+3. Remove the canary-specific sender service override from the Pi's runtime systemd configuration and reload systemd. Enable and start the shipped system collector on the desktop. Then enable and start `ai-watchdog-offhost-sender.timer` on the Pi. Confirm a fresh `last_heartbeat` from `off-host status` and delivery from `off-host sender-status` before rebooting. Both systems also need a persistent direct-link address configuration for their Ethernet interfaces.
+4. After a reboot, check that the same enrollment is still reporting, the prior event history is present, and the sender queue drains. If the cutover fails before reboot, stop the persistent collector before restarting the runtime collector so only one listener receives telemetry.
+
 ### Coverage limits
 
 This is a host-side detection and containment layer. It covers the host network namespace and the listed signals. Full-system hangs, a compromised kernel, and a sufficiently privileged attacker can defeat host-local enforcement. A separate switch, gateway, or management controller is required for containment when the host itself cannot execute. Payload inspection, malware scanning, and operating-system patch management are outside the implemented coverage.
@@ -534,6 +552,12 @@ Run the two-host outage check with the same verified Ubuntu image. It uses separ
 
 ```sh
 python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img
+```
+
+Use `--persistent-cutover` to rehearse a move from runtime directories to the shipped persistent services and reboot both disposable guests. It verifies that the original enrollment and stored event survive, a queued event drains after reboot, and retrying a prior export ID produces one stored copy.
+
+```sh
+python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img --persistent-cutover
 ```
 
 To check real Ethernet delivery from a Raspberry Pi, run the smoke test on the collector machine with the Pi's trusted SSH alias and the collector machine's IPv4 address on that link. The collector machine needs Python, OpenSSH, OpenSSL, and `tar`. The Pi needs Python, `tar`, and a regular SSH account. Both clocks must be synchronized.
