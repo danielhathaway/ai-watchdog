@@ -19,6 +19,11 @@ COLLECTOR_IP = "192.168.247.10"
 ENDPOINT_IP = "192.168.247.20"
 ENDPOINT = "endpoint-vm"
 COLLECTOR = "ai-watchdog-collector.service"
+USER_COLLECTOR = "ai-watchdog-observe-collector.service"
+USER_SENDER_TIMER = "ai-watchdog-observe-offhost-sender.timer"
+DESKTOP_APP = "/home/ubuntu/watchdog-source"
+DESKTOP_SETTINGS = f"{DESKTOP_APP}/.watchdog"
+DESKTOP_COLLECTOR_STATE = "/home/ubuntu/.local/state/ai-watchdog-collector"
 MONITOR = "ai-watchdog.service"
 SENDER = "ai-watchdog-offhost-sender.service"
 TIMER = "ai-watchdog-offhost-sender.timer"
@@ -116,7 +121,7 @@ class Guest:
             raise RuntimeError(f"{self.hostname}: remote command exited {result.returncode}\n{detail}")
         return None
 
-    def provision(self, source):
+    def provision(self, source, *, desktop=False):
         def boot_id():
             if self.process.poll() is not None:
                 raise RuntimeError(f"{self.hostname}: QEMU exited {self.process.returncode}")
@@ -132,18 +137,23 @@ class Guest:
         self.interface = self.ssh(interface_command)
         interface = shlex.quote(self.interface)
         self.ssh(f"sudo ip address add {self.address}/24 dev {interface} && sudo ip link set {interface} up")
-        self.ssh("mkdir /tmp/watchdog-source && tar xzf - -C /tmp/watchdog-source", source)
-        self.ssh(
-            "if ! test -x /usr/sbin/nft; then sudo apt-get -qq update && "
-            "sudo apt-get -qy install --no-install-recommends nftables || exit; fi; "
-            "sudo sh /tmp/watchdog-source/deploy/install.sh --without-clamav", timeout=180,
-        )
+        checkout = DESKTOP_APP if desktop else "/tmp/watchdog-source"
+        self.ssh(f"mkdir {checkout} && tar xzf - -C {checkout}", source)
+        if desktop:
+            self.ssh(f"sudo loginctl enable-linger ubuntu && "
+                     f"sh {checkout}/deploy/install-user.sh --without-clamav", timeout=180)
+        else:
+            self.ssh(
+                "if ! test -x /usr/sbin/nft; then sudo apt-get -qq update && "
+                "sudo apt-get -qy install --no-install-recommends nftables || exit; fi; "
+                f"sudo sh {checkout}/deploy/install.sh --without-clamav", timeout=180,
+            )
         print(f"Booted {hostname} ({machine_boot})", flush=True)
         return machine_boot
 
-    def put(self, name, data, *, directory=CONFIG):
+    def put(self, name, data, *, directory=CONFIG, owner="ai-watchdog"):
         path = shlex.quote(f"{directory}/{name}")
-        self.ssh(f"sudo install -m 0600 -o ai-watchdog -g ai-watchdog /dev/null {path} && "
+        self.ssh(f"sudo install -m 0600 -o {owner} -g {owner} /dev/null {path} && "
                  f"sudo tee {path} >/dev/null", data)
 
     def set_link(self, up):
@@ -165,7 +175,8 @@ class Guest:
 
     def diagnostics(self):
         try:
-            journal = self.ssh(f"sudo journalctl --no-pager -n 18 -u {MONITOR} -u {COLLECTOR} -u {SENDER}",
+            journal = self.ssh(f"sudo journalctl --no-pager -n 18 -u {MONITOR} -u {COLLECTOR} -u {SENDER}; "
+                               f"sudo journalctl --no-pager -n 12 _SYSTEMD_USER_UNIT={USER_COLLECTOR}",
                                required=False, timeout=12)
             if journal:
                 print(journal, file=sys.stderr)
@@ -342,14 +353,18 @@ with store.connect(Path('/var/lib/ai-watchdog-collector') / collector.STATE_NAME
           "the queue drained, and the retried event retained one stored copy.", flush=True)
 
 
+def persist_wire(guest):
+    netplan = (f"network:\n  version: 2\n  ethernets:\n    watchdog-telemetry:\n"
+               f"      match:\n        macaddress: '{guest.mac}'\n"
+               f"      addresses: [{guest.address}/24]\n      optional: true\n")
+    guest.ssh("sudo install -m 0600 /dev/null /etc/netplan/90-watchdog-cutover.yaml && "
+              "sudo tee /etc/netplan/90-watchdog-cutover.yaml >/dev/null && sudo netplan generate", netplan.encode())
+
+
 def prepare_cutover(collector, endpoint):
     for guest, group in ((collector, "ubuntu"), (endpoint, "ai-watchdog")):
         guest.ssh(f"sudo install -d -m 0750 -o root -g {group} {CUTOVER}")
-        netplan = (f"network:\n  version: 2\n  ethernets:\n    watchdog-telemetry:\n"
-                   f"      match:\n        macaddress: '{guest.mac}'\n"
-                   f"      addresses: [{guest.address}/24]\n      optional: true\n")
-        guest.ssh("sudo install -m 0600 /dev/null /etc/netplan/90-watchdog-cutover.yaml && "
-                  "sudo tee /etc/netplan/90-watchdog-cutover.yaml >/dev/null && sudo netplan generate", netplan.encode())
+        persist_wire(guest)
     collector.ssh(f"sudo install -d -m 0700 -o ubuntu -g ubuntu {CUTOVER}/state")
     endpoint.ssh(f"sudo cp -r {APP}/watchdog {CUTOVER}/watchdog")
     for guest, unit, role, options in (
@@ -374,6 +389,61 @@ def reboot_identity(guest, before):
         return boot if boot and boot != before else None
 
     return wait_for(f"new boot on {guest.hostname}", changed, 245)
+
+
+def tls_ready(endpoint, settings_dir):
+    return endpoint.ssh(
+        f"timeout 4 sudo -u ai-watchdog openssl s_client -brief -verify_return_error "
+        f"-verify_ip {COLLECTOR_IP} -CAfile {settings_dir}/certificate.pem "
+        f"-connect {COLLECTOR_IP}:9443 </dev/null 2>&1", required=False,
+    )
+
+
+def verify_desktop_collector(collector, endpoint, collector_boot):
+    def preview():
+        return json.loads(endpoint.ssh(f"cd {APP} && sudo -u ai-watchdog python3 -B -m watchdog off-host "
+                                       f"enrollment-preview --settings {CONFIG}/off-host-sender.json"))
+
+    def reported(title):
+        state = json.loads(collector.ssh(f"cd {DESKTOP_APP} && python3 -B -m watchdog off-host status "
+                                         f"--directory {DESKTOP_COLLECTOR_STATE}"))
+        host, = state["endpoints"]
+        evidence = matching(state, "events", title)
+        if evidence and host["status"] == "reporting" and preview()["pending_events"] == 0:
+            assert len(evidence) == 1 and not matching(state, "events", RETAINED)
+            return state, host
+
+    wait_for("desktop collector's initial new-only enrollment", lambda: not preview()["enrollment_required"], 75)
+    event(endpoint, "high", HIGH)
+    before, original = wait_for("event delivered to the desktop user service", lambda: reported(HIGH), 75)
+    saved, = matching(before, "events", HIGH)
+    assert collector.ssh(f"stat -c '%a:%U' {DESKTOP_COLLECTOR_STATE} "
+                         f"{DESKTOP_COLLECTOR_STATE}/telemetry.sqlite3") == "700:ubuntu\n600:ubuntu"
+    print("The installed desktop user service accepted telemetry and stored it privately.", flush=True)
+
+    endpoint.ssh(f"sudo systemctl stop {TIMER} {SENDER}")
+    collector.ssh("sudo systemd-run --quiet --on-active=3s /usr/bin/systemctl reboot")
+    wait_for("desktop guest listener going offline", lambda: not tls_ready(endpoint, CONFIG), 75)
+    event(endpoint, "critical", CRITICAL)
+    assert preview()["pending_events"] == 1
+    # Probe from the second guest before opening a new SSH session on the desktop.
+    wait_for("desktop collector listening after boot without a login", lambda: tls_ready(endpoint, CONFIG), 245)
+    reboot_identity(collector, collector_boot)
+    collector.ssh(f"systemctl --user is-active --quiet {USER_COLLECTOR} && "
+                  f"systemctl --user is-enabled --quiet {USER_COLLECTOR}")
+    assert collector.ssh(f"systemctl --user is-active {USER_SENDER_TIMER} || :") == "inactive"
+    assert collector.ssh(f"systemctl --user is-enabled {USER_SENDER_TIMER} || :") == "linked"
+    assert collector.ssh(f"systemctl is-active {COLLECTOR} || :") == "inactive"
+    enrollment = preview()
+    assert enrollment["history"] == "new-only" and not enrollment["enrollment_required"]
+    endpoint.ssh(f"sudo systemctl start {TIMER}")
+    after, current = wait_for("queued event and fresh heartbeat after desktop reboot",
+                              lambda: reported(CRITICAL), 75)
+    assert current["enrolled_at"] == original["enrolled_at"]
+    assert current["last_heartbeat"] > original["last_heartbeat"]
+    assert matching(after, "events", HIGH) == [saved]
+    print("The desktop collector started before login and retained history. A fresh heartbeat arrived, "
+          "the queued event arrived once, and the desktop sender stayed inactive.", flush=True)
 
 
 def verify_cutover(collector, endpoint, collector_boot, endpoint_boot):
@@ -447,8 +517,8 @@ def verify_cutover(collector, endpoint, collector_boot, endpoint_boot):
           "and deduplicated the prior export.", flush=True)
 
 
-def smoke(image, work, *, persistent_cutover=False, collector_recovery=False):
-    new_only = persistent_cutover or collector_recovery
+def smoke(image, work, *, persistent_cutover=False, collector_recovery=False, desktop_collector=False):
+    new_only = persistent_cutover or collector_recovery or desktop_collector
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", work / "guest-key"], check=True)
     source = subprocess.check_output(
         ["tar", "--exclude=__pycache__", "-czf", "-", "-C", REPO, "LICENSE", "deploy", "watchdog"]
@@ -459,14 +529,25 @@ def smoke(image, work, *, persistent_cutover=False, collector_recovery=False):
     with ExitStack() as stack:
         try:
             # The second NICs share an isolated wire. The first NICs keep SSH out of the test path.
-            collector.start(image, f"listen=127.0.0.1:{wire_port}", stack, reboot=persistent_cutover)
+            collector.start(image, f"listen=127.0.0.1:{wire_port}", stack,
+                            reboot=persistent_cutover or desktop_collector)
             wait_for("collector QEMU control socket", lambda: (collector.directory / "qmp").exists(), 10)
             endpoint.start(image, f"connect=127.0.0.1:{wire_port}", stack, reboot=persistent_cutover)
-            collector_boot, endpoint_boot = collector.provision(source), endpoint.provision(source)
+            collector_boot = collector.provision(source, desktop=desktop_collector)
+            endpoint_boot = endpoint.provision(source)
             assert collector_boot != endpoint_boot, "Guests must boot independently"
             settings_dir = CUTOVER if persistent_cutover else CONFIG
+            collector_settings = DESKTOP_SETTINGS if desktop_collector else settings_dir
+            collector_owner = "ubuntu" if desktop_collector else "ai-watchdog"
             if persistent_cutover:
                 prepare_cutover(collector, endpoint)
+            if desktop_collector:
+                persist_wire(collector)
+                assert collector.ssh(f"readlink -f ~/.config/systemd/user/{USER_COLLECTOR}") == (
+                    f"{DESKTOP_SETTINGS}/{USER_COLLECTOR}"
+                )
+                collector.ssh(f"systemctl --user start {USER_COLLECTOR}")
+                assert collector.ssh(f"systemctl --user is-active {USER_COLLECTOR} || :") == "inactive"
 
             cert, key = work / "certificate.pem", work / "tls.key"
             subprocess.run([
@@ -475,14 +556,15 @@ def smoke(image, work, *, persistent_cutover=False, collector_recovery=False):
                 "-keyout", key, "-out", cert,
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             credential = secrets.token_hex(32).encode()
-            for guest in (collector, endpoint):
-                guest.put("peer.key", credential, directory=settings_dir)
-                guest.put("certificate.pem", cert.read_bytes(), directory=settings_dir)
-            collector.put("tls.key", key.read_bytes(), directory=settings_dir)
+            endpoint.put("peer.key", credential, directory=settings_dir)
+            endpoint.put("certificate.pem", cert.read_bytes(), directory=settings_dir)
+            collector.put("peer.key", credential, directory=collector_settings, owner=collector_owner)
+            collector.put("certificate.pem", cert.read_bytes(), directory=collector_settings, owner=collector_owner)
+            collector.put("tls.key", key.read_bytes(), directory=collector_settings, owner=collector_owner)
             collector.put("off-host-collector.json", json.dumps({
                 "listen": COLLECTOR_IP, "port": 9443, "certificate": "certificate.pem", "private_key": "tls.key",
                 "endpoints": {ENDPOINT: "peer.key"}, "silence_seconds": SILENCE_SECONDS,
-            }).encode(), directory=settings_dir)
+            }).encode(), directory=collector_settings, owner=collector_owner)
             endpoint.put("off-host-sender.json", json.dumps({
                 "endpoint": ENDPOINT, "url": f"https://{COLLECTOR_IP}:9443", "key_file": "peer.key",
                 "ca_file": "certificate.pem", "history": "new-only" if new_only else "backfill",
@@ -495,16 +577,20 @@ def smoke(image, work, *, persistent_cutover=False, collector_recovery=False):
             wait_for("endpoint monitor heartbeat", lambda: heartbeat(endpoint, required=False), 45)
             event(endpoint, "high", RETAINED if new_only else HIGH)
             event(endpoint, "medium", MEDIUM)
-            collector.ssh(f"sudo systemctl start {COLLECTOR}")
-            wait_for("collector TLS listener", lambda: endpoint.ssh(
-                f"timeout 4 sudo -u ai-watchdog openssl s_client -brief -verify_return_error "
-                f"-verify_ip {COLLECTOR_IP} -CAfile {settings_dir}/certificate.pem "
-                f"-connect {COLLECTOR_IP}:9443 </dev/null 2>&1", required=False), 45)
+            if desktop_collector:
+                assert collector.ssh(f"systemctl --user is-enabled {USER_COLLECTOR} || :") == "linked"
+                assert collector.ssh(f"systemctl --user is-active {USER_COLLECTOR} || :") == "inactive"
+                collector.ssh(f"systemctl --user enable --now {USER_COLLECTOR}")
+            else:
+                collector.ssh(f"sudo systemctl start {COLLECTOR}")
+            wait_for("collector TLS listener", lambda: tls_ready(endpoint, settings_dir), 45)
             endpoint.ssh(f"sudo systemctl start {TIMER}")
             if persistent_cutover:
                 verify_cutover(collector, endpoint, collector_boot, endpoint_boot)
             elif collector_recovery:
                 verify_collector_recovery(collector, endpoint)
+            elif desktop_collector:
+                verify_desktop_collector(collector, endpoint, collector_boot)
             else:
                 verify_outage(collector, endpoint)
         except Exception:
@@ -519,14 +605,18 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--persistent-cutover", action="store_true", help="Verify persistent migration and reboot both guests")
     scenario.add_argument("--collector-recovery", action="store_true", help="Verify online backup and recovery to a fresh collector")
+    scenario.add_argument("--desktop-collector", action="store_true", help="Verify the installed desktop collector across reboot")
     args = parser.parse_args()
     image = args.image.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="watchdog-offhost-") as directory:
-        smoke(image, Path(directory), persistent_cutover=args.persistent_cutover, collector_recovery=args.collector_recovery)
+        smoke(image, Path(directory), persistent_cutover=args.persistent_cutover,
+              collector_recovery=args.collector_recovery, desktop_collector=args.desktop_collector)
     if args.persistent_cutover:
         print("WATCHDOG_OFFHOST_CUTOVER_PASS")
     elif args.collector_recovery:
         print("WATCHDOG_OFFHOST_COLLECTOR_RECOVERY_PASS")
+    elif args.desktop_collector:
+        print("WATCHDOG_OFFHOST_DESKTOP_COLLECTOR_PASS")
     else:
         print("WATCHDOG_OFFHOST_TWO_HOST_PASS")
 

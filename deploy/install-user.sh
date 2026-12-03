@@ -114,13 +114,34 @@ UMask=0077
 UNIT
 install -m 0600 "$source_dir/deploy/ai-watchdog-offhost-sender.timer" \
     "$state_dir/ai-watchdog-observe-offhost-sender.timer"
+cat > "$state_dir/ai-watchdog-observe-collector.service" <<UNIT
+[Unit]
+Description=Collect AI Watchdog off-host evidence as the desktop user
+ConditionPathExists=$state_dir/off-host-collector.json
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=$source_dir
+ExecStart=/usr/bin/python3 -B -m watchdog off-host serve --directory \${STATE_DIRECTORY} --settings $state_dir/off-host-collector.json
+Restart=on-failure
+RestartSec=5s
+StateDirectory=ai-watchdog-collector
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target
+UNIT
 systemctl --user link \
     "$state_dir/ai-watchdog-observe-vulnerability-refresh.service" \
     "$state_dir/ai-watchdog-observe-vulnerability-refresh.timer" \
     "$state_dir/ai-watchdog-observe-userspace.service" \
     "$state_dir/ai-watchdog-observe-userspace.timer" \
     "$state_dir/ai-watchdog-observe-offhost-sender.service" \
-    "$state_dir/ai-watchdog-observe-offhost-sender.timer"
+    "$state_dir/ai-watchdog-observe-offhost-sender.timer" \
+    "$state_dir/ai-watchdog-observe-collector.service"
 
 systemctl --user enable --now \
     "$state_dir/ai-watchdog-observe.service" \
