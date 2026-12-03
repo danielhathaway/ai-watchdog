@@ -429,6 +429,21 @@ sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host status
 
 Run the CLI from the installed application directory `/opt/ai-watchdog` or a checkout. The collector account owns the private database. Use `--limit` to change the number of recent events and alerts shown.
 
+#### Run the collector as a desktop user
+
+Run `./deploy/install-user.sh --without-clamav` from the checkout you intend to keep. The installer links the desktop collector unit for manual activation. Copy the collector configuration above to `.watchdog/off-host-collector.json` and place its certificate, private key, and endpoint key in `.watchdog`. Use mode `0600` for the settings and keys. Configure the listen address on a private interface that will have the same address after reboot.
+
+```sh
+systemctl --user enable --now ai-watchdog-observe-collector.service
+python3 -B -m watchdog off-host status --directory "$HOME/.local/state/ai-watchdog-collector"
+```
+
+The user service stores collector history separately from the monitor database. Its default state directory is `~/.local/state/ai-watchdog-collector`. Use the corresponding directory under `$XDG_STATE_HOME` if your systemd user manager sets it. Check startup and listener errors with `journalctl --user -u ai-watchdog-observe-collector.service`.
+
+For the collector to start at boot before login and keep running after logout, enable lingering for the desktop account with `loginctl enable-linger "$USER"`. Your system may require administrator authorization. The collector retries startup while its configured interface address is unavailable. Enabling the collector leaves the desktop sender disabled unless you enable the sender timer separately.
+
+#### Enroll an off-host sender
+
 On each system endpoint, save `/etc/ai-watchdog/off-host-sender.json` with mode `0600` and ownership by `ai-watchdog`:
 
 ```json
@@ -588,6 +603,12 @@ Use `--collector-recovery` to take and verify an online snapshot, then restore i
 
 ```sh
 python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img --collector-recovery
+```
+
+Use `--desktop-collector` to run the desktop installer in the collector VM and verify that the opt-in user unit starts before login after a reboot. The second VM checks certificate-verified connectivity, preserved history and enrollment, a fresh heartbeat, and queued delivery while the desktop sender stays disabled.
+
+```sh
+python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img --desktop-collector
 ```
 
 To check real Ethernet delivery from a Raspberry Pi, run the smoke test on the collector machine with the Pi's trusted SSH alias and the collector machine's IPv4 address on that link. The collector machine needs Python, OpenSSH, OpenSSL, and `tar`. The Pi needs Python, `tar`, and a regular SSH account. Both clocks must be synchronized.
