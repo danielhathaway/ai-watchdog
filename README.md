@@ -520,6 +520,27 @@ sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host restore-collecto
 
 Restore verifies the snapshot again before publishing the database. It refuses an active collector or a destination with an existing database. After startup, check `off-host status` for a fresh heartbeat and `off-host sender-status` on the endpoint for an empty queue. Recovery restores history as of the snapshot. Events the original collector acknowledged after that point may be missing because the sender has already marked them delivered.
 
+#### Schedule desktop collector snapshots
+
+The desktop installer links an opt-in backup timer. Start the desktop collector first, then enable backups separately:
+
+```sh
+systemctl --user enable --now ai-watchdog-observe-collector-backup.timer
+systemctl --user start ai-watchdog-observe-collector-backup.service
+```
+
+The timer runs daily and catches up with one run when the user manager starts after a missed schedule. The second command requests an immediate snapshot. The job takes the snapshot online and keeps the seven most recent verified scheduled backups by default. It verifies each new snapshot before rotating older verified snapshots. It leaves manual snapshots and unrecognized entries in place.
+
+Scheduled backups default to `~/.local/state/ai-watchdog-collector-scheduled-backups`, or the corresponding directory under the user manager's `$XDG_STATE_HOME`. Inspect the last attempt, last verified snapshot, and latest job error:
+
+```sh
+python3 -B -m watchdog off-host collector-backup-status \
+    --backup-directory "$HOME/.local/state/ai-watchdog-collector-scheduled-backups"
+journalctl --user -u ai-watchdog-observe-collector-backup.service
+```
+
+A failed run is reported by systemd. If snapshot creation or verification fails, the job retains the previous verified backup. For restore, use the snapshot subdirectory named by `last_snapshot` with `restore-collector`.
+
 ### Move a runtime telemetry canary to persistent services
 
 Stage the shipped collector unit on the desktop and use the installed Watchdog package on the Pi. Keep the existing collector bind address, port, endpoint name, and credential pair during the cutover. The sender uses the collector host, port, and endpoint name to identify its saved enrollment. The same identity preserves the Pi's history choice and delivery queue. Keep the desktop sender timer inactive.
@@ -605,7 +626,7 @@ Use `--collector-recovery` to take and verify an online snapshot, then restore i
 python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img --collector-recovery
 ```
 
-Use `--desktop-collector` to run the desktop installer in the collector VM and verify that the opt-in user unit starts before login after a reboot. The second VM checks certificate-verified connectivity, preserved history and enrollment, a fresh heartbeat, and queued delivery while the desktop sender stays disabled.
+Use `--desktop-collector` to run the desktop installer in the collector VM and verify that the opt-in user unit starts before login after a reboot. The second VM checks certificate-verified connectivity, preserved history and enrollment, a fresh heartbeat, and queued delivery while the desktop sender stays disabled. The test also checks online backup, failure reporting, retention of the last verified snapshot after failure, missed-run catch-up after reboot, rotation, and isolated restore.
 
 ```sh
 python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img --desktop-collector

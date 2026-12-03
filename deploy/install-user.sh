@@ -134,6 +134,32 @@ MemoryMax=256M
 [Install]
 WantedBy=default.target
 UNIT
+cat > "$state_dir/ai-watchdog-observe-collector-backup.service" <<UNIT
+[Unit]
+Description=Create and rotate verified AI Watchdog collector backups
+After=ai-watchdog-observe-collector.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=$source_dir
+ExecStart=/usr/bin/python3 -B -m watchdog off-host run-collector-backup --directory %S/ai-watchdog-collector --backup-directory \${STATE_DIRECTORY}
+StateDirectory=ai-watchdog-collector-scheduled-backups
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=5min
+UNIT
+cat > "$state_dir/ai-watchdog-observe-collector-backup.timer" <<UNIT
+[Unit]
+Description=Back up the AI Watchdog collector daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl --user link \
     "$state_dir/ai-watchdog-observe-vulnerability-refresh.service" \
     "$state_dir/ai-watchdog-observe-vulnerability-refresh.timer" \
@@ -141,7 +167,9 @@ systemctl --user link \
     "$state_dir/ai-watchdog-observe-userspace.timer" \
     "$state_dir/ai-watchdog-observe-offhost-sender.service" \
     "$state_dir/ai-watchdog-observe-offhost-sender.timer" \
-    "$state_dir/ai-watchdog-observe-collector.service"
+    "$state_dir/ai-watchdog-observe-collector.service" \
+    "$state_dir/ai-watchdog-observe-collector-backup.service" \
+    "$state_dir/ai-watchdog-observe-collector-backup.timer"
 
 systemctl --user enable --now \
     "$state_dir/ai-watchdog-observe.service" \
