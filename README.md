@@ -541,6 +541,25 @@ journalctl --user -u ai-watchdog-observe-collector-backup.service
 
 A failed run is reported by systemd. If snapshot creation or verification fails, the job retains the previous verified backup. For restore, use the snapshot subdirectory named by `last_snapshot` with `restore-collector`.
 
+#### Upload encrypted collector backups and drill recovery
+
+Use the same [encrypted backup job configuration](#schedule-off-host-backups-and-restore-drills) with a dedicated remote subdirectory for the collector. Run the upload as the collector account. Substitute its state directory if you use a system collector or set `$XDG_STATE_HOME`:
+
+```sh
+python3 -B -m watchdog backups publish --job /path/to/collector-upload.json \
+    --collector-directory "$HOME/.local/state/ai-watchdog-collector"
+python3 -B -m watchdog backups drill --collector --job /path/to/collector-drill.json
+```
+
+The upload takes a new online snapshot, encrypts it locally with the configured age recipient, and verifies the uploaded ciphertext by downloading it before applying retention. Collector archives use the `watchdog-collector-*.age` filename pattern for inventory and rotation. Keep the age identity on the verifier or in recovery storage. The archive contains the collector database and checksum manifest. Store the collector configuration, TLS material, and endpoint keys in your secure configuration backup.
+
+The drill uses the verifier’s read-only storage credentials. It downloads and verifies the ciphertext, decrypts it with the private identity, and restores the SQLite history into a temporary private directory. Use `--archive` to drill a specific retained collector archive. On a replacement collector, download the selected archive, provision its settings and credentials, and restore into an empty private state directory:
+
+```sh
+python3 -B -m watchdog off-host restore-collector --archive /path/to/collector.age \
+    --identity /path/to/private-identity --directory /path/to/empty-collector-state
+```
+
 ### Move a runtime telemetry canary to persistent services
 
 Stage the shipped collector unit on the desktop and use the installed Watchdog package on the Pi. Keep the existing collector bind address, port, endpoint name, and credential pair during the cutover. The sender uses the collector host, port, and endpoint name to identify its saved enrollment. The same identity preserves the Pi's history choice and delivery queue. Keep the desktop sender timer inactive.
@@ -630,6 +649,12 @@ Use `--desktop-collector` to run the desktop installer in the collector VM and v
 
 ```sh
 python3 -B tests/smoke/offhost_vms.py /path/to/ubuntu-24.04-server-cloudimg-amd64.img --desktop-collector
+```
+
+Exercise encrypted collector uploads, read-back verification, retention, and isolated restore with real `age` and `rclone` against a temporary local storage fixture:
+
+```sh
+python3 -B tests/smoke/collector_backup_remote.py
 ```
 
 To check real Ethernet delivery from a Raspberry Pi, run the smoke test on the collector machine with the Pi's trusted SSH alias and the collector machine's IPv4 address on that link. The collector machine needs Python, OpenSSH, OpenSSL, and `tar`. The Pi needs Python, `tar`, and a regular SSH account. Both clocks must be synchronized.

@@ -103,7 +103,10 @@ def main():
                             ("drill", "Run an isolated restore of the newest off-host backup")):
         job = backup_actions.add_parser(name, help=help_text)
         job.add_argument("--job", required=True, type=Path, help="Private backup job configuration")
-        if name == "drill":
+        if name == "publish":
+            job.add_argument("--collector-directory", type=Path, help="Snapshot and upload this collector's state")
+        else:
+            job.add_argument("--collector", action="store_true", help="Restore a collector archive in isolation")
             job.add_argument("--archive", help="Drill a specific retained archive instead of the newest one")
     receipt = actions.add_parser("backup-result", help="Record a systemd backup job result")
     receipt.add_argument("job", choices=("upload", "drill"))
@@ -133,10 +136,14 @@ def main():
     snapshot = collection.add_parser("backup-collector", help="Take a verified snapshot of a running collector")
     verification = collection.add_parser("verify-collector-backup", help="Check a collector backup")
     restore = collection.add_parser("restore-collector", help="Restore a verified backup to an empty collector")
+    restore_source = restore.add_mutually_exclusive_group(required=True)
+    restore_source.add_argument("--backup-directory", type=Path)
+    restore_source.add_argument("--archive", type=Path, help="Local encrypted collector archive")
+    restore.add_argument("--identity", type=Path, help="Private age identity for an encrypted archive")
     scheduled = collection.add_parser("run-collector-backup", help="Create, verify, and rotate scheduled collector snapshots")
     scheduled.add_argument("--keep", type=int, default=7, help="Number of verified snapshots to retain")
     backup_status = collection.add_parser("collector-backup-status", help="Read the last scheduled collector backup result")
-    for command in (snapshot, verification, restore, scheduled, backup_status):
+    for command in (snapshot, verification, scheduled, backup_status):
         command.add_argument("--backup-directory", type=Path, required=True)
     for command in (snapshot, restore, scheduled):
         command.add_argument("--directory", type=Path, default=collector_state)

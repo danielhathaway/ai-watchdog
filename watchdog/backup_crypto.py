@@ -15,10 +15,20 @@ AGE = "/usr/bin/age"
 RECIPIENT = re.compile(r"age1[ac-hj-np-z02-9]{58}")
 
 
-def export_backup(source, destination, recipient):
+def archive_files(source, collector_backup):
+    if collector_backup:
+        from . import collector
+
+        collector.verify_collector_backup(source)
+        return [backups.MANIFEST, collector.STATE_NAME]
+    manifest = backups.verify(source)
+    return [backups.MANIFEST, *manifest["files"]]
+
+
+def export_backup(source, destination, recipient, *, collector_backup=False):
     if not RECIPIENT.fullmatch(recipient):
         raise ValueError("Supply a native age X25519 recipient beginning with age1")
-    manifest = backups.verify(source)
+    files = archive_files(source, collector_backup)
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         encrypted = Path(directory) / "ciphertext"
         with encrypted.open("xb") as output:
@@ -27,7 +37,7 @@ def export_backup(source, destination, recipient):
                                   stdout=output, stderr=subprocess.DEVNULL) as age:
                 try:
                     with age.stdin, tarfile.open(fileobj=age.stdin, mode="w|") as archive:
-                        for name in [backups.MANIFEST, *manifest["files"]]:
+                        for name in files:
                             with backups.open_regular(source / name) as stream:
                                 header = tarfile.TarInfo(name)
                                 header.size = os.fstat(stream.fileno()).st_size
@@ -44,7 +54,7 @@ def export_backup(source, destination, recipient):
 
 
 @contextmanager
-def open_encrypted(source, identity):
+def open_encrypted(source, identity, *, collector_backup=False):
     with backups.open_regular(identity) as identity_file:
         info = os.fstat(identity_file.fileno())
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -61,23 +71,26 @@ def open_encrypted(source, identity):
             with tempfile.TemporaryDirectory(prefix="watchdog-restore-") as directory:
                 root = Path(directory)
                 try:
-                    unpack(plaintext, root)
+                    unpack(plaintext, root, collector_backup=collector_backup)
                 except tarfile.TarError as error:
                     raise ValueError("The encrypted payload is not a Watchdog backup archive") from error
-                manifest = backups.verify(root)
+                expected = set(archive_files(root, collector_backup))
                 actual = {str(file.relative_to(root)) for file in root.rglob("*") if file.is_file()}
-                if actual != set(manifest["files"]) | {backups.MANIFEST}:
+                if actual != expected:
                     raise ValueError("The encrypted archive and backup manifest list different files")
                 yield root
 
 
-def unpack(plaintext, directory):
+def unpack(plaintext, directory, *, collector_backup=False):
+    if collector_backup:
+        from .collector import STATE_NAME
+
     seen = set()
     with tarfile.open(fileobj=plaintext, mode="r:") as archive:
         for member in archive:
             name = member.name
-            if (not member.isreg() or name in seen
-                    or (name != backups.MANIFEST and not backups.FILE_NAME.fullmatch(name))):
+            allowed = name == STATE_NAME if collector_backup else backups.FILE_NAME.fullmatch(name)
+            if not member.isreg() or name in seen or (name != backups.MANIFEST and not allowed):
                 raise ValueError("The backup archive contains an unsafe or duplicate file entry")
             if len(seen) >= 256 or (name == backups.MANIFEST and member.size > 262144):
                 raise ValueError("The backup archive has too many entries or an oversized manifest")

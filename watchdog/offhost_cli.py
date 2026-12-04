@@ -2,8 +2,9 @@
 import json
 import os
 import sqlite3
+from contextlib import nullcontext
 
-from . import collector, collector_backup_job, offhost as telemetry
+from . import backup_crypto, collector, collector_backup_job, offhost as telemetry
 from .common import MONITOR_RUNTIME, configuration
 from .rollback import RollbackError
 
@@ -23,7 +24,12 @@ def run(args, parser, *, monitor_state):
             print("Collector backup verified.")
             return
         if args.operation == "restore-collector":
-            collector.restore_collector(args.backup_directory.absolute(), args.directory.absolute())
+            if (args.archive is None) != (args.identity is None):
+                parser.error("--archive and --identity must be supplied together")
+            source = (backup_crypto.open_encrypted(args.archive.absolute(), args.identity.absolute(), collector_backup=True)
+                      if args.archive is not None else nullcontext(args.backup_directory.absolute()))
+            with source as snapshot:
+                collector.restore_collector(snapshot, args.directory.absolute())
             print("Collector backup verified and restored.")
             return
         if args.operation == "run-collector-backup":
