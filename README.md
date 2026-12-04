@@ -541,19 +541,60 @@ journalctl --user -u ai-watchdog-observe-collector-backup.service
 
 A failed run is reported by systemd. If snapshot creation or verification fails, the job retains the previous verified backup. For restore, use the snapshot subdirectory named by `last_snapshot` with `restore-collector`.
 
-#### Upload encrypted collector backups and drill recovery
+#### Schedule encrypted collector uploads and independent restore drills
 
-Use the same [encrypted backup job configuration](#schedule-off-host-backups-and-restore-drills) with a dedicated remote subdirectory for the collector. Run the upload as the collector account. Substitute its state directory if you use a system collector or set `$XDG_STATE_HOME`:
+Install `age` and `rclone` on the collector and a separate verifier. Run `./deploy/install-user.sh --without-clamav` from the checkout on both machines to link the opt-in user timers. Use a dedicated remote subdirectory for the collector archives and separate rclone configurations for the two roles. Keep the private age identity on the verifier and in recovery storage. Use mode `0600` for the job files, rclone configs, and identity. For services that run before login, enable lingering for the respective accounts.
 
-```sh
-python3 -B -m watchdog backups publish --job /path/to/collector-upload.json \
-    --collector-directory "$HOME/.local/state/ai-watchdog-collector"
-python3 -B -m watchdog backups drill --collector --job /path/to/collector-drill.json
+On the desktop collector, save the following as `~/.config/ai-watchdog/collector-upload.json`. The user systemd manager honors `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` when set. Relative paths in the job files resolve from the job file's directory.
+
+```json
+{
+  "remote": "offsite:watchdog-backups/collector01",
+  "rclone_config": "collector-upload-rclone.conf",
+  "recipient": "age1...",
+  "keep": 30
+}
 ```
 
-The upload takes a new online snapshot, encrypts it locally with the configured age recipient, and verifies the uploaded ciphertext by downloading it before applying retention. Collector archives use the `watchdog-collector-*.age` filename pattern for inventory and rotation. Keep the age identity on the verifier or in recovery storage. The archive contains the collector database and checksum manifest. Store the collector configuration, TLS material, and endpoint keys in your secure configuration backup.
+```sh
+systemctl --user enable --now ai-watchdog-observe-collector-upload.timer
+systemctl --user start ai-watchdog-observe-collector-upload.service
+```
 
-The drill uses the verifier’s read-only storage credentials. It downloads and verifies the ciphertext, decrypts it with the private identity, and restores the SQLite history into a temporary private directory. Use `--archive` to drill a specific retained collector archive. On a replacement collector, download the selected archive, provision its settings and credentials, and restore into an empty private state directory:
+The daily upload takes a fresh online snapshot, encrypts it locally, and reads back the uploaded ciphertext before applying retention. Give the uploader list, read, write, and delete access to the dedicated subdirectory. Set `keep` to `0` for provider-managed retention. Collector rotation applies only to managed `watchdog-collector-*.age` archives.
+
+On the separate verifier, save the following as `~/.config/ai-watchdog/collector-drill.json`, using the same remote path and credentials with list and read access. Run the drill timer under the account that owns the private identity. The drill can run without a collector or its TLS and endpoint credentials on that host.
+
+```json
+{
+  "remote": "offsite:watchdog-backups/collector01",
+  "rclone_config": "collector-drill-rclone.conf",
+  "identity": "collector-drill-identity"
+}
+```
+
+```sh
+systemctl --user enable --now ai-watchdog-observe-collector-drill.timer
+systemctl --user start ai-watchdog-observe-collector-drill.service
+```
+
+The weekly drill downloads the newest collector archive, checks its digest, decrypts it, and restores and reads the SQLite history in a private temporary directory. Both timers catch up after a missed schedule. Inspect each role's status on its own host. The status shows the last success and failure, plus whether success is overdue. Defaults are 26 hours for an upload and 170 hours for a drill. Set `--max-hours` when checking against a different schedule. Use each service's journal to diagnose failures.
+
+```sh
+# Collector
+python3 -B -m watchdog off-host collector-remote-backup-status upload \
+    --job-config "${XDG_CONFIG_HOME:-$HOME/.config}/ai-watchdog/collector-upload.json" \
+    --state-directory "${XDG_STATE_HOME:-$HOME/.local/state}/ai-watchdog-collector-upload"
+
+# Verifier
+python3 -B -m watchdog off-host collector-remote-backup-status drill \
+    --job-config "${XDG_CONFIG_HOME:-$HOME/.config}/ai-watchdog/collector-drill.json" \
+    --state-directory "${XDG_STATE_HOME:-$HOME/.local/state}/ai-watchdog-collector-drill"
+```
+
+For a manually managed or system collector, run `backups publish --collector-directory /path/to/collector-state --job /path/to/collector-upload.json` as its owner. To drill a specific recovery point, run `backups drill --collector --job /path/to/collector-drill.json --archive ARCHIVE_NAME` on the verifier.
+
+Keep the collector settings, TLS material, and endpoint keys in a secure configuration backup. On a replacement collector, provision those settings and credentials and download the selected archive. Restore into an empty private state directory:
 
 ```sh
 python3 -B -m watchdog off-host restore-collector --archive /path/to/collector.age \
@@ -586,7 +627,7 @@ This is a host-side detection and containment layer. It covers the host network 
 
 From the checkout on Linux:
 
-`Watchdog defensive tests` runs the Python suite serially on every pull request and merge-queue entry and fails on skips. It then runs the single-guest systemd, advisory feed, SSH correlation, CA audit, and off-host checks. After that guest exits, the job runs the two-host outage check with two disposable Ubuntu VMs, each allocated 1 GiB of RAM. To enforce the gate, a repository administrator must require **Watchdog defensive tests** on `main` in a branch protection rule or ruleset. [GitHub required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)
+`Watchdog defensive tests` runs the Python suite serially on every pull request and merge-queue entry and fails on skips. It exercises encrypted collector backup and restore with real age and rclone, then runs the single-guest systemd, advisory feed, SSH correlation, CA audit, and off-host checks. After that guest exits, the job runs the two-host outage check with two disposable Ubuntu VMs, each allocated 1 GiB of RAM. To enforce the gate, a repository administrator must require **Watchdog defensive tests** on `main` in a branch protection rule or ruleset. [GitHub required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -665,6 +706,15 @@ python3 -B tests/smoke/offhost_pi.py rpi5-test 192.168.253.1 --history new-only
 ```
 
 The test stages the current checkout's Python modules on the Pi and uses a synthetic heartbeat, synthetic events, and private temporary state on both machines. It checks the enrollment preview and the selected history choice. It pauses test sends while Ethernet stays up, verifies that `sender-status` shows the backlog growing and checks for a single silence alert. On recovery, it checks that the backlog drains and that the collector deduplicates the retried critical event. It needs no elevated account on either machine and cleans up the temporary collector and endpoint state when it exits. A successful run prints `WATCHDOG_OFFHOST_PI_PASS`.
+
+Add `--pi-tools-directory /usr/bin` to rehearse encrypted recovery. This requires `age`, `age-keygen`, and `rclone` on the Pi, and `age` and `rclone` on the desktop. Use `--tools-directory` to point to another local tool directory.
+
+```sh
+python3 -B tests/smoke/offhost_pi.py rpi5-test 192.168.253.1 --history new-only \
+    --pi-tools-directory /usr/bin
+```
+
+The Pi generates the identity and drills a snapshot fetched from a temporary read-only HTTPS storage fixture over Ethernet. The recovered database then starts a replacement collector at the original test address. The rehearsal checks history and enrollment continuity, a fresh heartbeat, queue draining, retry deduplication, and the loss of an event acknowledged after the snapshot. It reports the replacement time and prints `WATCHDOG_OFFHOST_PI_ENCRYPTED_RECOVERY_PASS`.
 
 GitHub Actions runs the EICAR smoke test on pull requests and pushes to `main` that touch the installers, antivirus integration, or smoke test. The workflow also supports manual runs from the Actions tab.
 

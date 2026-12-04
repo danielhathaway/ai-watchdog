@@ -1,9 +1,11 @@
 """Verify off-host delivery from an SSH-connected Pi using temporary state."""
 
 import argparse
+import base64
 from contextlib import ExitStack
 import ipaddress
 import json
+import os
 from pathlib import Path
 import secrets
 import shlex
@@ -23,6 +25,13 @@ NEW_HIGH = "Pi smoke high-severity fixture after enrollment"
 MEDIUM = "Pi smoke medium-severity fixture"
 CRITICAL = "Pi smoke critical fixture queued during outage"
 OUTAGE_HIGH = "Pi smoke high-severity fixture queued during outage"
+AFTER_SNAPSHOT = "Pi smoke event acknowledged after the snapshot"
+RECOVERY_QUEUED = "Pi smoke event queued during collector replacement"
+TOOL_LAUNCHER = (
+    "import runpy,sys; from watchdog import backup_crypto,backup_job; "
+    "backup_crypto.AGE=sys.argv.pop(1); backup_job.RCLONE=sys.argv.pop(1); "
+    "runpy.run_module('watchdog',run_name='__main__')"
+)
 FIXTURE = """
 import json
 from pathlib import Path
@@ -171,7 +180,73 @@ def verify_outage(snapshot, fixture, sender_status, preview, history):
     print("The collector recorded one recovery and kept one copy of the critical event after retry.", flush=True)
 
 
-def smoke(host, address, work, history):
+def encrypted_snapshot(work, address, host, remote, live, cert, key, local_tools, pi_tools, stack):
+    def on_pi(command, data=None, *, timeout=25):
+        return ssh(host, f"umask 077 && cd {remote} && {command}", data, timeout=timeout)
+
+    pi_age_keygen = shlex.quote(str(pi_tools / "age-keygen"))
+    on_pi(f"{pi_age_keygen} -o recovery.identity")
+    recipient = on_pi(f"{pi_age_keygen} -y recovery.identity")
+    storage = work / "storage"
+    storage.mkdir()
+    upload_config = work / "upload.conf"
+    upload_config.write_text(f"[fixture]\ntype = alias\nremote = {storage}\n")
+    upload_job = work / "upload.json"
+    upload_job.write_text(json.dumps({
+        "remote": "fixture:backups/collector", "rclone_config": upload_config.name,
+        "recipient": recipient, "keep": 0,
+    }))
+    local_cli = [sys.executable, "-B", "-c", TOOL_LAUNCHER, local_tools / "age", local_tools / "rclone"]
+    output = subprocess.check_output([*local_cli, "backups", "publish", "--job", upload_job,
+                                      "--collector-directory", live], cwd=REPO, text=True, timeout=60)
+    name = output.split()[-1]
+
+    # The uploader writes to the storage fixture locally. The independent Pi verifier sees
+    # only its read-only HTTPS endpoint and keeps the private identity in its scratch directory.
+    with socket.socket() as listener:
+        listener.bind((address, 0))
+        storage_port = listener.getsockname()[1]
+    log = stack.enter_context((work / "storage.log").open("wb"))
+    server = subprocess.Popen([local_tools / "rclone", "serve", "webdav", storage, "--read-only",
+                               "--addr", f"{address}:{storage_port}", "--cert", cert, "--key", key],
+                              stdout=log, stderr=log)
+    stack.callback(stop, server)
+
+    def storage_ready():
+        if server.poll() is not None:
+            raise RuntimeError((work / "storage.log").read_text())
+        try:
+            with socket.create_connection((address, storage_port), timeout=1):
+                return True
+        except ConnectionRefusedError:
+            return False
+
+    wait_for("read-only backup storage", storage_ready, 15)
+    on_pi("cat > recovery.conf", f"[fixture]\ntype = webdav\nurl = https://{address}:{storage_port}/\n".encode())
+    on_pi("cat > recovery.json", json.dumps({
+        "remote": "fixture:backups/collector", "rclone_config": "recovery.conf", "identity": "recovery.identity",
+    }).encode())
+    pi_cli = shlex.join(["python3", "-B", "-c", TOOL_LAUNCHER, str(pi_tools / "age"), str(pi_tools / "rclone")])
+    drill = on_pi(f"RCLONE_CA_CERT=certificate.pem {pi_cli} backups drill --collector "
+                  f"--job recovery.json --archive {shlex.quote(name)}", timeout=90)
+    assert name in drill, drill
+    print("The Pi independently downloaded, decrypted, and drilled the encrypted snapshot.", flush=True)
+    return on_pi, pi_cli, name
+
+
+def restore_encrypted_snapshot(on_pi, pi_cli, name, pi_tools, replacement):
+    rclone = shlex.quote(str(pi_tools / "rclone"))
+    source = shlex.quote(f"fixture:backups/collector/{name}")
+    on_pi(f"{rclone} --ca-cert certificate.pem --config recovery.conf copyto {source} recovery.age && "
+          f"mkdir -m 700 restored && {pi_cli} off-host restore-collector --archive recovery.age "
+          "--identity recovery.identity --directory restored", timeout=90)
+    restored = on_pi("base64 -w0 restored/telemetry.sqlite3")
+    replacement.mkdir(mode=0o700)
+    with (replacement / "telemetry.sqlite3").open("xb") as stream:
+        stream.write(base64.b64decode(restored, validate=True))
+
+
+def smoke(host, address, work, history, *, local_tools=None, pi_tools=None):
     connection = ssh(host, 'printf "%s\\n" "$SSH_CONNECTION"').split()
     if len(connection) != 4 or connection[0] != address:
         raise ValueError("The collector IP must match this machine's address on the SSH link to the Pi")
@@ -208,6 +283,7 @@ def smoke(host, address, work, history):
     remote = shlex.quote(f"/tmp/watchdog-offhost-pi-{secrets.token_hex(12)}")
     cli = [sys.executable, "-B", "-m", "watchdog", "off-host"]
     log = work / "collector.log"
+    state = work / "live"
     with ExitStack() as stack:
         ssh(host, f"mkdir -m 700 -- {remote}")
         stack.callback(ssh, host, f"rm -rf -- {remote} && test ! -e {remote}")
@@ -230,27 +306,62 @@ def smoke(host, address, work, history):
                        "--directory . --settings sender.json")
             return json.loads(ssh(host, command))
 
-        output = stack.enter_context(log.open("wb"))
-        collector = subprocess.Popen(cli + ["serve", "--directory", str(work), "--settings", str(collector_settings)],
-                                     cwd=REPO, stdout=output, stderr=output)
-        stack.callback(stop, collector)
+        def start_collector(directory, logfile):
+            output = stack.enter_context(logfile.open("wb"))
+            process = subprocess.Popen(cli + ["serve", "--directory", str(directory),
+                                               "--settings", str(collector_settings)],
+                                       cwd=REPO, stdout=output, stderr=output)
+            stack.callback(stop, process)
 
-        def ready():
-            if collector.poll() is not None:
-                raise RuntimeError(f"Collector exited {collector.returncode}")
-            return "Off-host collector ready" in log.read_text()
+            def ready():
+                if process.poll() is not None:
+                    raise RuntimeError(f"Collector exited {process.returncode}")
+                return "Off-host collector ready" in logfile.read_text()
+
+            wait_for("collector readiness", ready, 15)
+            return process
 
         def snapshot():
-            status = json.loads(subprocess.check_output(cli + ["status", "--directory", str(work)],
+            status = json.loads(subprocess.check_output(cli + ["status", "--directory", str(state)],
                                                         cwd=REPO, timeout=10))
             endpoint, = status["endpoints"]
             assert endpoint["name"] == ENDPOINT, endpoint
             return status, endpoint
 
         try:
-            wait_for("collector readiness", ready, 15)
+            running = start_collector(state, log)
             print(f"Temporary collector listening on {address}:{port} for {host}.", flush=True)
             verify_outage(snapshot, fixture, sender_status, preview, history)
+            if pi_tools is not None:
+                before, enrolled = snapshot()
+                on_pi, pi_cli, name = encrypted_snapshot(
+                    work, address, host, remote, state, cert, key, local_tools, pi_tools, stack,
+                )
+                fixture("event", "high", AFTER_SNAPSHOT)
+                assert fixture("heartbeat", send=True)["events"] == 1
+                assert len(matching(snapshot()[0], "events", AFTER_SNAPSHOT)) == 1
+                started = time.monotonic()
+                stop(running)
+                fixture("event", "high", RECOVERY_QUEUED)
+                assert sender_status()["pending_events"] == 1 and not preview()["enrollment_required"]
+                state = work / "replacement"
+                restore_encrypted_snapshot(on_pi, pi_cli, name, pi_tools, state)
+                log = work / "replacement.log"
+                start_collector(state, log)
+                assert snapshot()[0] == before
+                fixture("retry", CRITICAL)
+                assert fixture("heartbeat", send=True) == {"heartbeat": True, "events": 2}
+                recovered, endpoint = snapshot()
+                assert endpoint["enrolled_at"] == enrolled["enrolled_at"] and not preview()["enrollment_required"]
+                assert endpoint["last_heartbeat"] > enrolled["last_heartbeat"]
+                assert sender_status()["pending_events"] == 0
+                assert len(matching(recovered, "events", CRITICAL)) == 1
+                assert len(matching(recovered, "events", RECOVERY_QUEUED)) == 1
+                assert not matching(recovered, "events", AFTER_SNAPSHOT)
+                print(f"Replacement resumed the same enrollment in {time.monotonic() - started:.1f}s; "
+                      "the queue drained, the retry was deduplicated, and the post-snapshot loss was confirmed.",
+                      flush=True)
+                print("WATCHDOG_OFFHOST_PI_ENCRYPTED_RECOVERY_PASS", flush=True)
         except Exception:
             print(log.read_text(), file=sys.stderr, end="")
             raise
@@ -262,11 +373,19 @@ def main():
     parser.add_argument("collector_ip", type=ipaddress.IPv4Address, help="This machine's IPv4 address on the Pi link")
     parser.add_argument("--history", choices=("new-only", "backfill"), default="backfill",
                         help="History policy to test (default: backfill)")
+    parser.add_argument("--pi-tools-directory", type=Path,
+                        help="Run encrypted recovery with age, age-keygen, and rclone in this absolute path on the Pi")
+    parser.add_argument("--tools-directory", type=Path, default=Path("/usr/bin"),
+                        help="Local age and rclone directory for the encrypted recovery rehearsal")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run Python without optimization so smoke-test assertions are enabled")
+    if args.pi_tools_directory is not None and not args.pi_tools_directory.is_absolute():
+        parser.error("--pi-tools-directory must be an absolute path on the Pi")
+    os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="watchdog-offhost-pi-") as directory:
-        smoke(args.host, str(args.collector_ip), Path(directory), args.history)
+        smoke(args.host, str(args.collector_ip), Path(directory), args.history,
+              local_tools=args.tools_directory.resolve(), pi_tools=args.pi_tools_directory)
     print("WATCHDOG_OFFHOST_PI_PASS")
 
 

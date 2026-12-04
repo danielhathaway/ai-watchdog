@@ -10,10 +10,15 @@ from .common import CONFIG
 
 
 def record_result(args, parser):
-    from . import backup_health
+    from . import backup_health, collector_backup_job
 
     try:
-        backup_health.record(args.job, time.time(), os.environ)
+        if args.collector_state_directory is None:
+            backup_health.record(args.job, time.time(), os.environ)
+        else:
+            collector_backup_job.record_remote_result(
+                args.collector_state_directory, args.job, time.time(), os.environ,
+            )
     except (OSError, ValueError) as error:
         parser.exit(1, f"Could not record scheduled backup result: {error}\n")
 

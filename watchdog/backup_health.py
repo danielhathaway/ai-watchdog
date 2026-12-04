@@ -47,14 +47,18 @@ def check_directory():
         raise ValueError("Unsafe scheduled backup result directory")
 
 
+def result_key(environment):
+    success = (environment.get("SERVICE_RESULT"), environment.get("EXIT_CODE"),
+               environment.get("EXIT_STATUS")) == ("success", "exited", "0")
+    return "success_at" if success else "failure_at"
+
+
 def record(job, now, environment):
     if os.geteuid() != 0 or job not in JOBS:
         raise ValueError("Scheduled backup results must come from a system service")
     check_directory()
-    success = (environment.get("SERVICE_RESULT"), environment.get("EXIT_CODE"),
-               environment.get("EXIT_STATUS")) == ("success", "exited", "0")
     result = receipt(job)
-    result["success_at" if success else "failure_at"] = now
+    result[result_key(environment)] = now
     write_json(STATE / f"{job}.json", result, mode=0o644)
 
 
