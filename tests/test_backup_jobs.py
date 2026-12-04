@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from watchdog import backup_health, backup_job, backup_verifier, store
+from watchdog import backup_health, backup_job, backup_verifier, collector_backup_job, store
 
 
 class BackupJobTests(unittest.TestCase):
@@ -80,6 +80,34 @@ class BackupJobTests(unittest.TestCase):
             backup_job.settings(job, "drill")
         credentials.chmod(0o600)
         self.assertEqual(credentials, backup_job.settings(job, "drill")["rclone_config"])
+
+    def test_collector_result_preserves_last_success_through_timeout_and_overdue(self):
+        config = self.workspace / "job.json"
+        config.touch(mode=0o600)
+        os.utime(config, (100, 100))
+        state = self.workspace / "receipts"
+        waiting = collector_backup_job.remote_status(state, "drill", config, 100, max_hours=1)
+        self.assertEqual("waiting", waiting["last_result"])
+        self.assertFalse(waiting["overdue"])
+        self.assertFalse(state.exists())
+
+        state.mkdir(mode=0o700)
+        success = {"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"}
+        collector_backup_job.record_remote_result(state, "drill", 200, success)
+        collector_backup_job.record_remote_result(state, "drill", 300, {"SERVICE_RESULT": "timeout"})
+        failed = collector_backup_job.remote_status(state, "drill", config, 3799, max_hours=1)
+        self.assertEqual("failed", failed["last_result"])
+        self.assertEqual(200, failed["last_success_at"])
+        self.assertEqual(300, failed["last_failure_at"])
+        self.assertFalse(failed["overdue"])
+        self.assertTrue(collector_backup_job.remote_status(state, "drill", config, 3800, 1)["overdue"])
+
+        collector_backup_job.record_remote_result(state, "drill", 3900, success)
+        recovered = collector_backup_job.remote_status(state, "drill", config, 3900, 1)
+        self.assertEqual("succeeded", recovered["last_result"])
+        self.assertEqual(300, recovered["last_failure_at"])
+        self.assertFalse(recovered["overdue"])
+        self.assertEqual("waiting", collector_backup_job.remote_status(state, "upload", config, 3900)["last_result"])
 
 
 class BackupHealthTests(unittest.TestCase):

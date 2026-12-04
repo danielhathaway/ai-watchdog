@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import time
 from contextlib import nullcontext
 
 from . import backup_crypto, collector, collector_backup_job, offhost as telemetry
@@ -38,6 +39,12 @@ def run(args, parser, *, monitor_state):
             return
         if args.operation == "collector-backup-status":
             print(json.dumps(collector_backup_job.status(args.backup_directory.absolute()), indent=2))
+            return
+        if args.operation == "collector-remote-backup-status":
+            result = collector_backup_job.remote_status(
+                args.state_directory, args.job, args.job_config, time.time(), args.max_hours,
+            )
+            print(json.dumps(result, indent=2))
             return
         if args.operation == "serve":
             args.directory.mkdir(mode=0o700, parents=True, exist_ok=True)

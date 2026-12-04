@@ -110,6 +110,7 @@ def main():
             job.add_argument("--archive", help="Drill a specific retained archive instead of the newest one")
     receipt = actions.add_parser("backup-result", help="Record a systemd backup job result")
     receipt.add_argument("job", choices=("upload", "drill"))
+    receipt.add_argument("--collector-state-directory", type=Path, help="Private collector job result directory")
     sync = actions.add_parser("backup-verifier", help="Send or import authenticated verifier results")
     sync.add_argument("operation", choices=("report", "import"))
     collector_state = Path("/var/lib/ai-watchdog-collector")
@@ -143,6 +144,12 @@ def main():
     scheduled = collection.add_parser("run-collector-backup", help="Create, verify, and rotate scheduled collector snapshots")
     scheduled.add_argument("--keep", type=int, default=7, help="Number of verified snapshots to retain")
     backup_status = collection.add_parser("collector-backup-status", help="Read the last scheduled collector backup result")
+    remote_status = collection.add_parser("collector-remote-backup-status",
+                                          help="Read the scheduled encrypted collector backup or drill result")
+    remote_status.add_argument("job", choices=("upload", "drill"))
+    remote_status.add_argument("--job-config", type=Path, required=True)
+    remote_status.add_argument("--state-directory", type=Path, required=True)
+    remote_status.add_argument("--max-hours", type=int, help="Override the job freshness deadline")
     for command in (snapshot, verification, scheduled, backup_status):
         command.add_argument("--backup-directory", type=Path, required=True)
     for command in (snapshot, restore, scheduled):

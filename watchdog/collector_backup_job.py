@@ -7,13 +7,14 @@ import secrets
 import sqlite3
 import time
 
-from . import backups, collector, offhost
+from . import backup_health, backups, collector, offhost
 from .backup_job import private_file
 from .common import write_json
 
 SNAPSHOT = re.compile(r"collector-[0-9]{20}-[0-9a-f]{16}")
 STATUS = "status.json"
 JOB_ERRORS = (OSError, ValueError, sqlite3.Error)
+REMOTE_MAX_HOURS = {"upload": 26, "drill": 170}
 
 
 def status(root):
@@ -23,6 +24,46 @@ def status(root):
             return json.load(stream)
     except FileNotFoundError:
         return {"last_attempt_at": None, "last_success_at": None, "last_snapshot": None, "last_error": None}
+
+
+def remote_receipt(directory, job):
+    try:
+        backups.private_directory(directory)
+        with private_file(directory / f"{job}.json") as stream:
+            result = json.loads(stream.read(4097))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(result, dict):
+        raise ValueError("Invalid scheduled collector backup result")
+    return backup_health.receipt_times(result)
+
+
+def record_remote_result(directory, job, now, environment):
+    backups.private_directory(directory)
+    result = remote_receipt(directory, job)
+    result[backup_health.result_key(environment)] = now
+    write_json(directory / f"{job}.json", result)
+
+
+def remote_status(directory, job, config, now, max_hours=None):
+    with private_file(config) as stream:
+        configured = min(now, os.fstat(stream.fileno()).st_mtime)
+    if max_hours is None:
+        max_hours = REMOTE_MAX_HOURS[job]
+    if max_hours < 1:
+        raise ValueError("The maximum job age must be at least one hour")
+    times = {key: at for key, at in remote_receipt(directory, job).items() if at <= now}
+    success = times.get("success_at")
+    failure = times.get("failure_at")
+    deadline = (success or configured) + max_hours * 3600
+    return {
+        "job": job,
+        "last_success_at": success,
+        "last_failure_at": failure,
+        "last_result": "failed" if (failure or 0) > (success or 0) else "succeeded" if success else "waiting",
+        "deadline": deadline,
+        "overdue": now >= deadline,
+    }
 
 
 def rotate(root, newest, keep):
