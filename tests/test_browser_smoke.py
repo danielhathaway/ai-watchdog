@@ -40,10 +40,14 @@ class BrowserSmoke(unittest.TestCase):
                                 {"subject": "CN=Test CA", "sha256": "a" * 64, "issues": ["unapproved-fingerprint"]},
                             ],
                         }]}})
-                        store.property_set(db, "backup_health", {"upload": {"status": "overdue", "deadline": now - 60},
-                                                                 "verifier": {"status": "failed", "failure_at": now - 30,
-                                                                              "verifier": "verifier-test", "reported_at": now - 1300,
-                                                                              "report_status": "overdue", "report_deadline": now - 100}})
+                        store.property_set(db, "backup_health", {
+                            "upload": {"status": "overdue", "deadline": now - 60},
+                            "verifier": {"status": "failed", "failure_at": now - 30, "verifier": "verifier-test",
+                                         "reported_at": now - 1300, "report_status": "overdue", "report_deadline": now - 100},
+                            "collector-upload": {"status": "overdue", "success_at": now - 100000, "deadline": now - 60},
+                            "collector-drill": {"status": "healthy", "success_at": now - 90, "deadline": now + 600000,
+                                                "reported_at": now - 60, "verifier": "pi-restore-test"},
+                        })
                         vulnerability = {
                             "status": "recorded", "unresolved": 1, "known_exploited": 1,
                             "report_at": now,
@@ -160,6 +164,12 @@ class BrowserSmoke(unittest.TestCase):
                  "document.querySelector('#backup-health').innerText.includes('Reports overdue') && "
                  "document.querySelector('#backup-health').innerText.includes('Report deadline') && "
                  "document.querySelector('#backup-health').innerText.includes('Last run failed')")
+        wait_for("Array.from(document.querySelectorAll('#backup-health > div')).some(row => "
+                 "['Collector encrypted uploads', 'Overdue', 'Last verified upload', 'Upload deadline']"
+                 ".every(label => row.innerText.includes(label))) && "
+                 "Array.from(document.querySelectorAll('#backup-health > div')).some(row => "
+                 "['Collector restore drill', 'Healthy', 'pi-restore-test', 'Last successful restore', 'Drill deadline']"
+                 ".every(label => row.innerText.includes(label)))")
         wait_for("['CISA KEV', 'Stale', 'Refresh failed', 'CVE-2026-10001', 'reboot required', "
                  "'example.service', 'Restart required', 'restarted.service', 'Patched files loaded'].every("
                  "label => document.querySelector('#vulnerability-status').innerText.includes(label))")

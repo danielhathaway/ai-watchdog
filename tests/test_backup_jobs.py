@@ -233,3 +233,19 @@ class BackupVerifierTests(unittest.TestCase):
                 backup_verifier.import_report(self.report)
                 backup_verifier.import_report({**self.report, "sent_at": 999})
                 self.assertEqual(self.report, json.loads(path.read_bytes()))
+
+    def test_collector_reports_require_the_collector_scope_and_ignore_replays(self):
+        collector = {**self.report, "scope": "collector", "success_at": 995}
+        self.assertEqual(collector, backup_verifier.validate(
+            self.envelope(collector), "test-verifier", self.key, 1000, collector=True,
+        ))
+        for payload, is_collector in ((self.report, True), (collector, False)):
+            with self.assertRaisesRegex(ValueError, "invalid or its signature"):
+                backup_verifier.validate(self.envelope(payload), "test-verifier", self.key, 1000,
+                                         collector=is_collector)
+
+        with tempfile.TemporaryDirectory() as workspace:
+            state = Path(workspace) / "collector-verifier-import"
+            backup_verifier.import_report(collector, state)
+            backup_verifier.import_report({**collector, "sent_at": 999, "success_at": 998}, state)
+            self.assertEqual(collector, collector_backup_job.read_remote_record(state, "verifier"))

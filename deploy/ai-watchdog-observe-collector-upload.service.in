@@ -1,0 +1,15 @@
+[Unit]
+Description=Publish a verified encrypted AI Watchdog collector backup
+After=ai-watchdog-observe-collector.service
+ConditionPathExists=%E/ai-watchdog/collector-upload.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=@SOURCE_DIR@
+ExecStart=/usr/bin/python3 -B -m watchdog backups publish --job %E/ai-watchdog/collector-upload.json --collector-directory %S/ai-watchdog-collector
+ExecStopPost=/usr/bin/python3 -B -m watchdog backup-result upload --collector-state-directory ${STATE_DIRECTORY}
+StateDirectory=ai-watchdog-collector-upload
+StateDirectoryMode=0700
+TimeoutStartSec=45min
+UMask=0077
+NoNewPrivileges=yes

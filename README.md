@@ -518,7 +518,20 @@ sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host restore-collecto
     --backup-directory /var/lib/ai-watchdog-collector-backups/snapshot-01
 ```
 
-Restore verifies the snapshot again before publishing the database. It refuses an active collector or a destination with an existing database. After startup, check `off-host status` for a fresh heartbeat and `off-host sender-status` on the endpoint for an empty queue. Recovery restores history as of the snapshot. Events the original collector acknowledged after that point may be missing because the sender has already marked them delivered.
+Restore verifies the snapshot again before publishing the database. It refuses an active collector or a destination with an existing database. After startup, check `off-host status` for a fresh heartbeat and `off-host sender-status` on the endpoint for an empty queue.
+
+#### Replay acknowledgments after restoring an older snapshot
+
+Once the replacement collector is running at the original destination, run `off-host replay` on each endpoint as the account that owns its sender state. Use the Unix timestamp printed by the restore command for `--since`. Choose an earlier cutoff if needed to cover clock skew, or if an older archive lacks a recorded start time.
+
+```sh
+sudo -u ai-watchdog -- /usr/bin/python3 -B -m watchdog off-host replay \
+    --settings /etc/ai-watchdog/off-host-sender.json --since SNAPSHOT_START_UNIX
+```
+
+For a user endpoint, pass `--directory .watchdog --settings .watchdog/off-host-sender.json` instead. Replay selects retained high and critical events by acknowledgment time, including events recorded before the snapshot and first delivered afterward. Each invocation sends up to 128 events by default. Set `--limit` to between 1 and 256. If the JSON response includes a non-null `next_after_id`, repeat with the same options and pass that value as `--after-id`. If an invocation fails, retry it with the same arguments. The collector deduplicates by the original export ID and preserves its existing copy of each event. Pending events still go through the sender timer.
+
+Acknowledgments created by older sender versions have no timestamp. Use `--include-undated` when the recovery window may contain those acknowledgments. They share the same page limit and can include any retained event previously acknowledged for this destination. Sender retention still determines which events are available to replay, and events excluded by the enrollment policy stay excluded.
 
 #### Schedule desktop collector snapshots
 
@@ -600,6 +613,30 @@ Keep the collector settings, TLS material, and endpoint keys in a secure configu
 python3 -B -m watchdog off-host restore-collector --archive /path/to/collector.age \
     --identity /path/to/private-identity --directory /path/to/empty-collector-state
 ```
+
+#### Show collector backup health on the desktop dashboard
+
+The desktop user's **Sensors → Off-host backups** panel reads the uploader's local receipt. Run the dashboard and the collector upload timer under the same account. The panel shows the last verified upload and, when verifier reporting is configured, the last successful Pi restore. Missed deadlines create activity alerts once per incident. A fresh success clears the overdue state and records a recovery event. The dashboard settings `backup_upload_max_hours` and `backup_drill_max_hours` default to 26 and 170 hours.
+
+To add the Pi drill, run the updated user installer on both hosts and create `collector-verifier-report.json` on the Pi and `collector-verifier-import.json` on the desktop under `${XDG_CONFIG_HOME:-$HOME/.config}/ai-watchdog`. Use the same verifier name, signing key, and dedicated status prefix on both hosts. Use separate rclone configurations. Give the reporter permission to write the status object and give the desktop read access. Keep the status prefix separate from backup archives. The signing key is 32 random bytes encoded as 64 hexadecimal characters, which can be generated with `openssl rand -hex 32`. Keep the job files, key, and rclone configurations private with mode `0600`. The desktop needs neither the Pi's age identity nor access to its backup credentials.
+
+```json
+{
+  "verifier": "rpi5",
+  "remote": "offsite:watchdog-status/collector01",
+  "rclone_config": "collector-verifier-rclone.conf",
+  "key_file": "collector-verifier.key"
+}
+```
+
+```sh
+# Pi
+systemctl --user enable --now ai-watchdog-observe-collector-verifier@report.timer
+# Desktop
+systemctl --user enable --now ai-watchdog-observe-collector-verifier@import.timer
+```
+
+For an immediate sync, start the Pi's `@report.service` and then the desktop's `@import.service`. Keep both clocks synchronized. A fresh report carries the recorded drill time, so publishing it again does not extend the drill deadline.
 
 ### Move a runtime telemetry canary to persistent services
 
@@ -714,7 +751,7 @@ python3 -B tests/smoke/offhost_pi.py rpi5-test 192.168.253.1 --history new-only 
     --pi-tools-directory /usr/bin
 ```
 
-The Pi generates the identity and drills a snapshot fetched from a temporary read-only HTTPS storage fixture over Ethernet. The recovered database then starts a replacement collector at the original test address. The rehearsal checks history and enrollment continuity, a fresh heartbeat, queue draining, retry deduplication, and the loss of an event acknowledged after the snapshot. It reports the replacement time and prints `WATCHDOG_OFFHOST_PI_ENCRYPTED_RECOVERY_PASS`.
+The Pi generates the identity and drills a snapshot fetched from a temporary read-only HTTPS storage fixture over Ethernet. The recovered database then starts a replacement collector at the original test address. The rehearsal verifies that two events acknowledged after the snapshot are recovered in bounded pages, including an event recorded before the snapshot. It repeats a page and replays across the snapshot boundary to verify deduplication. It also checks enrollment continuity, a fresh heartbeat, and queue draining. A pass prints `WATCHDOG_OFFHOST_PI_ENCRYPTED_RECOVERY_PASS`.
 
 GitHub Actions runs the EICAR smoke test on pull requests and pushes to `main` that touch the installers, antivirus integration, or smoke test. The workflow also supports manual runs from the Actions tab.
 
@@ -731,6 +768,20 @@ python3 -B tests/release_check.py --arm64-pi rpi5-test --baseline 1155857 --cand
 ```
 
 The check runs the upgrade and desktop rollback with committed application files, private temporary state, and dedicated observe-only user services on a loopback port. It records the installed commit at each stage and verifies configuration, dashboard authentication, event history, and the rollback backup. After cleanup it compares the installed system Watchdog units' state, process IDs, and restart counts with their values before the test. A passing run prints `WATCHDOG_ARM64_UPGRADE_ROLLBACK_PASS`. A failed enabled check exits nonzero.
+
+#### Two-host systemd collector check
+
+Use the directly connected desktop and an ARM64 Pi with active systemd user managers, synchronized clocks, and a trusted Pi SSH alias. The check stages the current checkout and uses temporary units and storage. Both hosts need `age`, `age-keygen`, and `rclone`. The desktop also needs OpenSSL. Use the optional tool-directory flags when the binaries are outside `/usr/bin`.
+
+```sh
+python3 -B tests/release_check.py --collector-systemd-pi rpi5-test --collector-ip 192.168.253.1
+```
+
+The Pi sender timer delivers a synthetic heartbeat and event to the desktop collector. The desktop upload timer writes an encrypted archive, reads it back, and is stopped across its next scheduled run. Starting that timer again verifies systemd's persistent catch-up behavior. The Pi drill timer then restores the catch-up archive from a temporary read-only HTTPS endpoint using a private identity generated on the Pi. The test accelerates the calendar schedules, removes its units and state, and checks the live units' state and process IDs. It does not restart either user manager or touch the configured backup destinations. A passing run prints `WATCHDOG_PI_SYSTEMD_COLLECTOR_PASS`.
+
+The check also uses the upload receipt and a signed Pi drill report to verify that both dashboard alerts fire once and clear independently after successful runs. It then runs the encrypted Ethernet recovery rehearsal in `new-only` mode to verify that replay recovers post-snapshot acknowledgments without duplicates. The full check also prints `WATCHDOG_OFFHOST_PI_ENCRYPTED_RECOVERY_PASS`.
+
+#### System-wide upgrade smoke test
 
 Run the verified system-wide upgrade smoke test with a Pi SSH account that has noninteractive sudo and an existing `ai-watchdog` service account.
 

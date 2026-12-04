@@ -16,6 +16,7 @@ on:
       - 'deploy/ai-watchdog-runtime-processes.service'
       - 'deploy/ai-watchdog-offhost-sender.*'
       - 'deploy/ai-watchdog-collector.service'
+      - 'deploy/ai-watchdog-observe-*.service.in'
       - 'watchdog/__main__.py'
       - 'watchdog/antivirus.py'
       - 'watchdog/backups.py'

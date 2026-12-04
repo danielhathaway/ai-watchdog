@@ -1,0 +1,13 @@
+[Unit]
+Description=Send AI Watchdog user events and endpoint heartbeat
+After=ai-watchdog-observe.service
+ConditionPathExists=@STATE_DIR@/off-host-sender.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=@SOURCE_DIR@
+ExecStart=/usr/bin/python3 -B -m watchdog --config @STATE_DIR@/config.json off-host send --settings @STATE_DIR@/off-host-sender.json --directory @STATE_DIR@
+TimeoutStartSec=30s
+MemoryMax=128M
+NoNewPrivileges=yes
+UMask=0077

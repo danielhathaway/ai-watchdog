@@ -30,8 +30,10 @@ def run(args, parser, *, monitor_state):
             source = (backup_crypto.open_encrypted(args.archive.absolute(), args.identity.absolute(), collector_backup=True)
                       if args.archive is not None else nullcontext(args.backup_directory.absolute()))
             with source as snapshot:
-                collector.restore_collector(snapshot, args.directory.absolute())
+                started_at = collector.restore_collector(snapshot, args.directory.absolute())
             print("Collector backup verified and restored.")
+            if started_at is not None:
+                print(f"Snapshot started at Unix timestamp {started_at}.")
             return
         if args.operation == "run-collector-backup":
             snapshot = collector_backup_job.run(args.directory.absolute(), args.backup_directory.absolute(), args.keep)
@@ -54,6 +56,10 @@ def run(args, parser, *, monitor_state):
         if args.operation == "send":
             runtime = args.runtime or (MONITOR_RUNTIME if args.directory == monitor_state else args.directory)
             result = telemetry.send(args.directory, runtime, configuration(args.config), args.settings)
+            print(json.dumps(result))
+        elif args.operation == "replay":
+            result = telemetry.replay(args.directory, args.settings, args.since, args.limit, args.after_id,
+                                      include_undated=args.include_undated)
             print(json.dumps(result))
         elif args.operation == "serve":
             collector.serve(args.directory, args.settings)

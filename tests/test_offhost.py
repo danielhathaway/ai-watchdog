@@ -200,6 +200,53 @@ class OffHostTests(unittest.TestCase):
             self.assertIsNone(store.property_get(db, offhost.SENDER_STATUS))
         self.assertFalse((self.root / "offhost-send.lock").exists())
 
+    def test_replay_selects_acknowledgments_without_changing_the_sender_queue(self):
+        database = self.root / "monitor.sqlite3"
+        store.initialize(database)
+        destination = ["localhost", 8443, "a"]
+        with store.connect(database) as db:
+            db.execute("ALTER TABLE offhost_delivery DROP COLUMN acknowledged_at")
+            store.property_set(db, offhost.DESTINATION, destination)
+            for title, delivered in (("Undated", 1), ("Before snapshot", 1), ("Delayed acknowledgment", 1),
+                                     ("After snapshot", 1), ("Excluded", offhost.EXCLUDED), ("Pending", 0)):
+                event_id = store.event(db, NOW - 100 if title != "After snapshot" else NOW, "high", "fixture", title)
+                db.execute("INSERT INTO offhost_delivery (event_id, delivered) VALUES (?,?)", (event_id, delivered))
+        store.initialize(database)
+        config = self.root / "sender.json"
+        key = self.root / "endpoint.key"
+        write_json(config, {"endpoint": "a", "url": "https://localhost:8443", "key_file": key.name})
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        with store.connect(database) as db:
+            db.executemany("UPDATE offhost_delivery SET acknowledged_at=? WHERE event_id=?",
+                           [(NOW - 1, 2), (NOW, 3), (NOW + 1, 4)])
+            original = db.execute("SELECT * FROM offhost_delivery ORDER BY event_id").fetchall()
+
+        with patch.object(offhost.time, "time", return_value=NOW + 10), patch.object(offhost, "transmit") as send:
+            first = offhost.replay(self.root, config, NOW, 1, 0)
+            self.assertEqual({"events": 1, "next_after_id": 3}, first)
+            self.assertEqual({"events": 1, "next_after_id": None},
+                             offhost.replay(self.root, config, NOW, 1, first["next_after_id"]))
+            self.assertEqual({"events": 3, "next_after_id": None},
+                             offhost.replay(self.root, config, NOW, 10, 0, include_undated=True))
+            reports = [call.args[-1] for call in send.call_args_list]
+            self.assertEqual([["Delayed acknowledgment"], ["After snapshot"],
+                              ["Undated", "Delayed acknowledgment", "After snapshot"]],
+                             [[event["title"] for event in report["events"]] for report in reports])
+            self.assertTrue(all(report["boot_id"] is None for report in reports))
+            self.assertEqual(original[2]["export_id"], reports[0]["events"][0]["id"])
+            with self.assertRaises(ValueError):
+                offhost.replay(self.root, config, NOW, offhost.REPLAY_LIMIT + 1, 0)
+            write_json(config, {"endpoint": "b", "url": "https://localhost:8443", "key_file": key.name,
+                                "history": "backfill"})
+            with self.assertRaises(offhost.EnrollmentRequired):
+                offhost.replay(self.root, config, NOW, 10, 0)
+            self.assertEqual(3, send.call_count)
+        with store.connect(database) as db:
+            self.assertEqual(original, db.execute("SELECT * FROM offhost_delivery ORDER BY event_id").fetchall())
+            self.assertEqual(destination, store.property_get(db, offhost.DESTINATION))
+            self.assertIsNone(store.property_get(db, offhost.SENDER_STATUS))
+
     def test_first_enrollment_preview_and_new_only_exclude_retained_events(self):
         database = self.root / "monitor.sqlite3"
         store.initialize(database)

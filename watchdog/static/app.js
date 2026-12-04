@@ -636,7 +636,8 @@ function renderSystemChecks() {
 }
 
 function renderBackupHealth() {
-  const names = {upload: "Encrypted backup uploads", drill: "Restore drills", verifier: "Remote verifier"};
+  const names = {upload: "Encrypted backup uploads", drill: "Restore drills", verifier: "Remote verifier",
+    "collector-upload": "Collector encrypted uploads", "collector-drill": "Collector restore drill"};
   const labels = {healthy: "Healthy", overdue: "Overdue", failed: "Last run failed", waiting: "Waiting for first run"};
   const colors = {healthy: "good-text", overdue: "bad-text", failed: "bad-text", waiting: "warning-text"};
   const rows = Object.entries(snapshot.backup_health ?? {}).map(([job, report]) => {
@@ -655,9 +656,14 @@ function renderBackupHealth() {
         ? `${report.verifier} · Last report ${fullDate(report.reported_at)}` : "No verifier report received"));
       if (report.report_deadline) detail.append(element("span", `Report deadline ${fullDate(report.report_deadline)}`));
     }
-    if (report.success_at) detail.append(element("span", `Last successful run ${fullDate(report.success_at)}`));
+    if (job === "collector-drill") detail.append(element("span", report.reported_at
+      ? `${report.verifier} · Last report ${fullDate(report.reported_at)}` : "No verifier report received"));
+    const upload = job === "upload" || job === "collector-upload";
+    const successLabel = job === "collector-upload" ? "Last verified upload"
+      : job === "collector-drill" ? "Last successful restore" : "Last successful run";
+    if (report.success_at) detail.append(element("span", `${successLabel} ${fullDate(report.success_at)}`));
     if (report.failure_at) detail.append(element("span", `Last failed run ${fullDate(report.failure_at)}`));
-    if (report.deadline) detail.append(element("span", `${job === "upload" ? "Upload" : "Drill"} deadline ${fullDate(report.deadline)}`));
+    if (report.deadline) detail.append(element("span", `${upload ? "Upload" : "Drill"} deadline ${fullDate(report.deadline)}`));
     row.append(element("dt", names[job]), detail);
     return row;
   });
