@@ -17,7 +17,9 @@ from . import backup_crypto, backups
 from .common import configuration
 
 RCLONE = "/usr/bin/rclone"
-OBJECT = re.compile(r"watchdog-[0-9]{8}T[0-9]{12}Z-[a-f0-9]{16}-([a-f0-9]{64})\.age")
+OBJECT_SUFFIX = r"-[0-9]{8}T[0-9]{12}Z-[a-f0-9]{16}-([a-f0-9]{64})\.age"
+OBJECT = re.compile("watchdog" + OBJECT_SUFFIX)
+COLLECTOR_OBJECT = re.compile("watchdog-collector" + OBJECT_SUFFIX)
 REMOTE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
 
 
@@ -64,9 +66,11 @@ def settings(path, operation):
 
 
 class Remote:
-    def __init__(self, options):
+    def __init__(self, options, *, collector_backup=False):
         self.folder = options["remote"]
         self.config = options["rclone_config"]
+        self.prefix = "watchdog-collector" if collector_backup else "watchdog"
+        self.object_pattern = COLLECTOR_OBJECT if collector_backup else OBJECT
 
     def run(self, *arguments, capture=False):
         operation = arguments[0]
@@ -84,17 +88,17 @@ class Remote:
 
     def names(self):
         entries = json.loads(self.run("lsjson", self.folder, "--files-only", "--max-depth", "1", capture=True))
-        return sorted({item["Name"] for item in entries if OBJECT.fullmatch(item["Name"])}, reverse=True)
+        return sorted({item["Name"] for item in entries if self.object_pattern.fullmatch(item["Name"])}, reverse=True)
 
     def download(self, name, destination):
         self.run("copyto", f"{self.folder}/{name}", str(destination))
-        if backups.checksum(destination)["sha256"] != OBJECT.fullmatch(name)[1]:
+        if backups.checksum(destination)["sha256"] != self.object_pattern.fullmatch(name)[1]:
             raise ValueError("The off-host archive did not match its SHA-256 digest")
 
     def publish(self, ciphertext, workspace, keep):
         digest = backups.checksum(ciphertext)["sha256"]
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        name = f"watchdog-{timestamp}-{secrets.token_hex(8)}-{digest}.age"
+        name = f"{self.prefix}-{timestamp}-{secrets.token_hex(8)}-{digest}.age"
         self.run("copyto", str(ciphertext), f"{self.folder}/{name}", "--immutable")
         self.download(name, workspace / "readback.age")
         names = self.names()
@@ -115,6 +119,20 @@ def publish(installation, options):
         ciphertext = workspace / "sealed.age"
         backup_crypto.export_backup(source, ciphertext, options["recipient"])
         return Remote(options).publish(ciphertext, workspace, options["keep"])
+
+
+def publish_collector(directory, options):
+    from . import collector, offhost
+
+    backups.private_directory(directory)
+    with offhost.exclusive(directory, "off-host-upload.lock"), \
+         tempfile.TemporaryDirectory(prefix="watchdog-collector-upload-") as directory_name:
+        workspace = Path(directory_name)
+        snapshot = workspace / "snapshot"
+        ciphertext = workspace / "sealed.age"
+        collector.backup_collector(directory, snapshot)
+        backup_crypto.export_backup(snapshot, ciphertext, options["recipient"], collector_backup=True)
+        return Remote(options, collector_backup=True).publish(ciphertext, workspace, options["keep"])
 
 
 def drill_dashboard(state):
@@ -145,8 +163,8 @@ def drill_dashboard(state):
             worker.join(timeout=4)
 
 
-def drill(options, desktop, archive=None):
-    remote = Remote(options)
+def drill(options, desktop, archive=None, *, collector_backup=False):
+    remote = Remote(options, collector_backup=collector_backup)
     names = remote.names()
     if not names:
         raise ValueError("No managed encrypted archives are available for the restore drill")
@@ -154,10 +172,19 @@ def drill(options, desktop, archive=None):
         raise ValueError("The selected archive is not in the managed off-host inventory")
     name = archive or names[0]
     with tempfile.TemporaryDirectory(prefix="watchdog-drill-") as directory:
-        ciphertext = Path(directory) / "restore.age"
+        workspace = Path(directory)
+        ciphertext = workspace / "restore.age"
         remote.download(name, ciphertext)
-        with backup_crypto.open_encrypted(ciphertext, options["identity"]) as source:
-            if backups.read_manifest(source)["mode"] != ("desktop" if desktop else "system"):
-                raise ValueError("The backup and drill installation modes differ")
-            drill_dashboard(source / "state")
+        with backup_crypto.open_encrypted(ciphertext, options["identity"], collector_backup=collector_backup) as source:
+            if collector_backup:
+                from . import collector
+
+                restored = workspace / "collector"
+                restored.mkdir(mode=0o700)
+                collector.restore_collector(source, restored)
+                collector.status(restored / collector.STATE_NAME, 1)
+            else:
+                if backups.read_manifest(source)["mode"] != ("desktop" if desktop else "system"):
+                    raise ValueError("The backup and drill installation modes differ")
+                drill_dashboard(source / "state")
     return name

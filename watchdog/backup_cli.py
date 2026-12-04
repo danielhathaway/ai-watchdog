@@ -45,11 +45,19 @@ def run(args, parser):
         elif args.operation in {"publish", "drill"}:
             options = backup_job.settings(args.job.absolute(), args.operation)
             if args.operation == "publish":
-                name = backup_job.publish(installation, options)
+                if args.collector_directory is not None:
+                    if args.desktop:
+                        parser.error("Use --collector-directory without --desktop")
+                    name = backup_job.publish_collector(args.collector_directory.absolute(), options)
+                else:
+                    name = backup_job.publish(installation, options)
                 print(f"Encrypted backup uploaded and verified: {name}")
             else:
-                name = backup_job.drill(options, args.desktop, args.archive)
-                print(f"Isolated restore drill passed the authenticated dashboard health check: {name}")
+                if args.collector and args.desktop:
+                    parser.error("Use --collector without --desktop")
+                name = backup_job.drill(options, args.desktop, args.archive, collector_backup=args.collector)
+                check = "collector history check" if args.collector else "authenticated dashboard health check"
+                print(f"Isolated restore drill passed the {check}: {name}")
         elif args.operation == "export":
             backup_crypto.export_backup(args.source.resolve(strict=True), args.destination.absolute(), args.recipient)
             print(f"Encrypted backup exported: {args.destination}")
