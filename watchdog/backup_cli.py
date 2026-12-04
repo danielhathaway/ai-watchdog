@@ -27,7 +27,7 @@ def sync_verifier(args, parser):
     from . import backup_verifier
 
     try:
-        backup_verifier.sync(args.operation, time.time())
+        backup_verifier.sync(args.operation, time.time(), collector=args.collector)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Could not sync verifier status: {error}\n")
 

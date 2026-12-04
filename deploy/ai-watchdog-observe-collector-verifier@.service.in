@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync Watchdog collector verifier status (%i)
+ConditionPathExists=%E/ai-watchdog/collector-verifier-%i.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=@SOURCE_DIR@
+ExecStart=/usr/bin/python3 -B -m watchdog backup-verifier %i --collector
+TimeoutStartSec=3min
+NoNewPrivileges=yes
+UMask=0077

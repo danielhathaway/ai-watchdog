@@ -26,6 +26,7 @@ MEDIUM = "Pi smoke medium-severity fixture"
 CRITICAL = "Pi smoke critical fixture queued during outage"
 OUTAGE_HIGH = "Pi smoke high-severity fixture queued during outage"
 AFTER_SNAPSHOT = "Pi smoke event acknowledged after the snapshot"
+DELAYED_ACK = "Pi smoke event recorded before the snapshot and acknowledged afterward"
 RECOVERY_QUEUED = "Pi smoke event queued during collector replacement"
 TOOL_LAUNCHER = (
     "import runpy,sys; from watchdog import backup_crypto,backup_job; "
@@ -180,6 +181,32 @@ def verify_outage(snapshot, fixture, sender_status, preview, history):
     print("The collector recorded one recovery and kept one copy of the critical event after retry.", flush=True)
 
 
+def start_webdav_storage(work, address, storage, cert, key, local_tools, stack, *, read_only=True):
+    with socket.socket() as listener:
+        listener.bind((address, 0))
+        storage_port = listener.getsockname()[1]
+    log_path = work / f"{storage.name}.log"
+    log = stack.enter_context(log_path.open("wb"))
+    command = [local_tools / "rclone", "serve", "webdav", storage,
+               "--addr", f"{address}:{storage_port}", "--cert", cert, "--key", key]
+    if read_only:
+        command.append("--read-only")
+    server = subprocess.Popen(command, stdout=log, stderr=log)
+    stack.callback(stop, server)
+
+    def storage_ready():
+        if server.poll() is not None:
+            raise RuntimeError(log_path.read_text())
+        try:
+            with socket.create_connection((address, storage_port), timeout=1):
+                return True
+        except ConnectionRefusedError:
+            return False
+
+    wait_for("temporary WebDAV storage", storage_ready, 15)
+    return storage_port
+
+
 def encrypted_snapshot(work, address, host, remote, live, cert, key, local_tools, pi_tools, stack):
     def on_pi(command, data=None, *, timeout=25):
         return ssh(host, f"umask 077 && cd {remote} && {command}", data, timeout=timeout)
@@ -203,25 +230,7 @@ def encrypted_snapshot(work, address, host, remote, live, cert, key, local_tools
 
     # The uploader writes to the storage fixture locally. The independent Pi verifier sees
     # only its read-only HTTPS endpoint and keeps the private identity in its scratch directory.
-    with socket.socket() as listener:
-        listener.bind((address, 0))
-        storage_port = listener.getsockname()[1]
-    log = stack.enter_context((work / "storage.log").open("wb"))
-    server = subprocess.Popen([local_tools / "rclone", "serve", "webdav", storage, "--read-only",
-                               "--addr", f"{address}:{storage_port}", "--cert", cert, "--key", key],
-                              stdout=log, stderr=log)
-    stack.callback(stop, server)
-
-    def storage_ready():
-        if server.poll() is not None:
-            raise RuntimeError((work / "storage.log").read_text())
-        try:
-            with socket.create_connection((address, storage_port), timeout=1):
-                return True
-        except ConnectionRefusedError:
-            return False
-
-    wait_for("read-only backup storage", storage_ready, 15)
+    storage_port = start_webdav_storage(work, address, storage, cert, key, local_tools, stack)
     on_pi("cat > recovery.conf", f"[fixture]\ntype = webdav\nurl = https://{address}:{storage_port}/\n".encode())
     on_pi("cat > recovery.json", json.dumps({
         "remote": "fixture:backups/collector", "rclone_config": "recovery.conf", "identity": "recovery.identity",
@@ -237,13 +246,16 @@ def encrypted_snapshot(work, address, host, remote, live, cert, key, local_tools
 def restore_encrypted_snapshot(on_pi, pi_cli, name, pi_tools, replacement):
     rclone = shlex.quote(str(pi_tools / "rclone"))
     source = shlex.quote(f"fixture:backups/collector/{name}")
-    on_pi(f"{rclone} --ca-cert certificate.pem --config recovery.conf copyto {source} recovery.age && "
-          f"mkdir -m 700 restored && {pi_cli} off-host restore-collector --archive recovery.age "
-          "--identity recovery.identity --directory restored", timeout=90)
+    output = on_pi(f"{rclone} --ca-cert certificate.pem --config recovery.conf copyto {source} recovery.age && "
+                   f"mkdir -m 700 restored && {pi_cli} off-host restore-collector --archive recovery.age "
+                   "--identity recovery.identity --directory restored", timeout=90)
     restored = on_pi("base64 -w0 restored/telemetry.sqlite3")
     replacement.mkdir(mode=0o700)
     with (replacement / "telemetry.sqlite3").open("xb") as stream:
         stream.write(base64.b64decode(restored, validate=True))
+    prefix = "Snapshot started at Unix timestamp "
+    return float(next(line.removeprefix(prefix).removesuffix(".")
+                      for line in output.splitlines() if line.startswith(prefix)))
 
 
 def smoke(host, address, work, history, *, local_tools=None, pi_tools=None):
@@ -306,6 +318,11 @@ def smoke(host, address, work, history, *, local_tools=None, pi_tools=None):
                        "--directory . --settings sender.json")
             return json.loads(ssh(host, command))
 
+        def replay(since, limit, after_id=0):
+            command = (f"umask 077 && cd {remote} && python3 -B -m watchdog off-host replay --directory . "
+                       f"--settings sender.json --since {since} --limit {limit} --after-id {after_id}")
+            return json.loads(ssh(host, command))
+
         def start_collector(directory, logfile):
             output = stack.enter_context(logfile.open("wb"))
             process = subprocess.Popen(cli + ["serve", "--directory", str(directory),
@@ -334,32 +351,50 @@ def smoke(host, address, work, history, *, local_tools=None, pi_tools=None):
             verify_outage(snapshot, fixture, sender_status, preview, history)
             if pi_tools is not None:
                 before, enrolled = snapshot()
+                fixture("event", "high", DELAYED_ACK)
                 on_pi, pi_cli, name = encrypted_snapshot(
                     work, address, host, remote, state, cert, key, local_tools, pi_tools, stack,
                 )
                 fixture("event", "high", AFTER_SNAPSHOT)
-                assert fixture("heartbeat", send=True)["events"] == 1
-                assert len(matching(snapshot()[0], "events", AFTER_SNAPSHOT)) == 1
+                assert fixture("heartbeat", send=True)["events"] == 2
+                original = snapshot()[0]
+                event_ids = {title: matching(original, "events", title)[0]["event_id"]
+                             for title in (DELAYED_ACK, AFTER_SNAPSHOT)}
                 started = time.monotonic()
                 stop(running)
                 fixture("event", "high", RECOVERY_QUEUED)
                 assert sender_status()["pending_events"] == 1 and not preview()["enrollment_required"]
                 state = work / "replacement"
-                restore_encrypted_snapshot(on_pi, pi_cli, name, pi_tools, state)
+                cutoff = restore_encrypted_snapshot(on_pi, pi_cli, name, pi_tools, state)
                 log = work / "replacement.log"
                 start_collector(state, log)
                 assert snapshot()[0] == before
-                fixture("retry", CRITICAL)
-                assert fixture("heartbeat", send=True) == {"heartbeat": True, "events": 2}
+                first = replay(cutoff, 1)
+                assert first["events"] == 1 and first["next_after_id"] is not None, first
+                assert replay(cutoff, 1, first["next_after_id"]) == {"events": 1, "next_after_id": None}
+                assert replay(cutoff, 1) == first, "Retry changed the replay cursor"
+                overlap = replay(cutoff - 120, 32)
+                assert overlap["events"] > 2 and overlap["next_after_id"] is None, overlap
+                replayed, endpoint = snapshot()
+                assert endpoint["last_heartbeat"] == enrolled["last_heartbeat"]
+                assert sender_status()["pending_events"] == 1
+                assert len(replayed["events"]) == len(before["events"]) + 2, replayed
+                for title, original_id in event_ids.items():
+                    recovered_event, = matching(replayed, "events", title)
+                    assert recovered_event["event_id"] == original_id, recovered_event
+                original_events = {row["event_id"]: row for row in before["events"]}
+                assert all(row == original_events[row["event_id"]] for row in replayed["events"]
+                           if row["event_id"] in original_events)
+                assert fixture("heartbeat", send=True) == {"heartbeat": True, "events": 1}
                 recovered, endpoint = snapshot()
                 assert endpoint["enrolled_at"] == enrolled["enrolled_at"] and not preview()["enrollment_required"]
                 assert endpoint["last_heartbeat"] > enrolled["last_heartbeat"]
                 assert sender_status()["pending_events"] == 0
                 assert len(matching(recovered, "events", CRITICAL)) == 1
                 assert len(matching(recovered, "events", RECOVERY_QUEUED)) == 1
-                assert not matching(recovered, "events", AFTER_SNAPSHOT)
+                assert len(recovered["events"]) == len(before["events"]) + 3, recovered
                 print(f"Replacement resumed the same enrollment in {time.monotonic() - started:.1f}s; "
-                      "the queue drained, the retry was deduplicated, and the post-snapshot loss was confirmed.",
+                      "both post-snapshot acknowledgments were recovered without duplicates, and the queue drained.",
                       flush=True)
                 print("WATCHDOG_OFFHOST_PI_ENCRYPTED_RECOVERY_PASS", flush=True)
         except Exception:

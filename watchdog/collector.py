@@ -216,6 +216,7 @@ def verify_snapshot(database, expected):
 
 
 def backup_collector(source, destination):
+    started_at = time.time()
     backups.private_directory(source)
     original = source / STATE_NAME
     database_file(original, os.geteuid())
@@ -240,7 +241,8 @@ def backup_collector(source, destination):
             verify_collector_tables(staged)
             sync_path(staged)
             os.link(staged, snapshot, follow_symlinks=False)
-        write_json(manifest, {"version": 1, "kind": "off-host-collector", "at": time.time(),
+        write_json(manifest, {"version": 1, "kind": "off-host-collector", "at": max(started_at, time.time()),
+                              "started_at": started_at,
                               "database": backups.checksum(snapshot)})
         sync_path(destination, os.O_DIRECTORY)
         sync_path(destination.parent, os.O_DIRECTORY)
@@ -261,28 +263,34 @@ def collector_backup_manifest(directory):
     if (not isinstance(manifest, dict) or type(manifest.get("version")) is not int or manifest["version"] != 1
             or manifest.get("kind") != "off-host-collector"):
         raise ValueError("Unsupported or malformed collector backup manifest")
+    if "started_at" in manifest:
+        started_at, completed_at = manifest["started_at"], manifest.get("at")
+        if (type(started_at) not in (int, float) or type(completed_at) not in (int, float)
+                or not 0 < started_at <= completed_at < float("inf")):
+            raise ValueError("Collector backup manifest has invalid snapshot timestamps")
     entry = manifest.get("database")
     if (not isinstance(entry, dict) or set(entry) != {"bytes", "sha256"} or type(entry["bytes"]) is not int
             or entry["bytes"] < 1 or not isinstance(entry["sha256"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
         raise ValueError("Collector backup manifest is missing a valid database checksum")
-    return entry
+    return manifest
 
 
 def verify_collector_backup(directory):
-    expected = collector_backup_manifest(directory)
+    manifest = collector_backup_manifest(directory)
     database = directory / STATE_NAME
     database_file(database, os.geteuid())
-    verify_snapshot(database, expected)
+    verify_snapshot(database, manifest["database"])
 
 
 def restore_collector(source, destination):
-    expected = collector_backup_manifest(source)
+    manifest = collector_backup_manifest(source)
     with install_database(destination) as staged:
         metadata = copy_regular(source / STATE_NAME, staged)
         if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
             raise ValueError("Use a private collector backup database owned by this account")
-        verify_snapshot(staged, expected)
+        verify_snapshot(staged, manifest["database"])
+    return manifest.get("started_at")
 
 
 class Handler(BaseHTTPRequestHandler):

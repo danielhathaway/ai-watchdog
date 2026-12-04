@@ -97,43 +97,14 @@ UNIT
 sed 's/PartOf=ai-watchdog.service/PartOf=ai-watchdog-observe.service/' \
     "$source_dir/deploy/ai-watchdog-userspace.timer" \
     > "$state_dir/ai-watchdog-observe-userspace.timer"
-cat > "$state_dir/ai-watchdog-observe-offhost-sender.service" <<UNIT
-[Unit]
-Description=Send AI Watchdog user events and endpoint heartbeat
-After=ai-watchdog-observe.service
-ConditionPathExists=$state_dir/off-host-sender.json
-
-[Service]
-Type=oneshot
-WorkingDirectory=$source_dir
-ExecStart=/usr/bin/python3 -B -m watchdog --config $state_dir/config.json off-host send --settings $state_dir/off-host-sender.json --directory $state_dir
-TimeoutStartSec=30s
-MemoryMax=128M
-NoNewPrivileges=yes
-UMask=0077
-UNIT
+write_unit() {
+    sed -e "s|@SOURCE_DIR@|$source_dir|g" -e "s|@STATE_DIR@|$state_dir|g" \
+        "$source_dir/deploy/$1.in" > "$state_dir/$1"
+}
+write_unit ai-watchdog-observe-offhost-sender.service
 install -m 0600 "$source_dir/deploy/ai-watchdog-offhost-sender.timer" \
     "$state_dir/ai-watchdog-observe-offhost-sender.timer"
-cat > "$state_dir/ai-watchdog-observe-collector.service" <<UNIT
-[Unit]
-Description=Collect AI Watchdog off-host evidence as the desktop user
-ConditionPathExists=$state_dir/off-host-collector.json
-StartLimitIntervalSec=0
-
-[Service]
-WorkingDirectory=$source_dir
-ExecStart=/usr/bin/python3 -B -m watchdog off-host serve --directory \${STATE_DIRECTORY} --settings $state_dir/off-host-collector.json
-Restart=on-failure
-RestartSec=5s
-StateDirectory=ai-watchdog-collector
-StateDirectoryMode=0700
-UMask=0077
-NoNewPrivileges=yes
-MemoryMax=256M
-
-[Install]
-WantedBy=default.target
-UNIT
+write_unit ai-watchdog-observe-collector.service
 cat > "$state_dir/ai-watchdog-observe-collector-backup.service" <<UNIT
 [Unit]
 Description=Create and rotate verified AI Watchdog collector backups
@@ -160,43 +131,15 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
-cat > "$state_dir/ai-watchdog-observe-collector-upload.service" <<UNIT
-[Unit]
-Description=Publish a verified encrypted AI Watchdog collector backup
-After=ai-watchdog-observe-collector.service
-ConditionPathExists=%E/ai-watchdog/collector-upload.json
-
-[Service]
-Type=oneshot
-WorkingDirectory=$source_dir
-ExecStart=/usr/bin/python3 -B -m watchdog backups publish --job %E/ai-watchdog/collector-upload.json --collector-directory %S/ai-watchdog-collector
-ExecStopPost=/usr/bin/python3 -B -m watchdog backup-result upload --collector-state-directory \${STATE_DIRECTORY}
-StateDirectory=ai-watchdog-collector-upload
-StateDirectoryMode=0700
-TimeoutStartSec=45min
-UMask=0077
-NoNewPrivileges=yes
-UNIT
+write_unit ai-watchdog-observe-collector-upload.service
 install -m 0600 "$source_dir/deploy/ai-watchdog-backup-upload.timer" \
     "$state_dir/ai-watchdog-observe-collector-upload.timer"
-cat > "$state_dir/ai-watchdog-observe-collector-drill.service" <<UNIT
-[Unit]
-Description=Run an isolated AI Watchdog collector restore drill
-ConditionPathExists=%E/ai-watchdog/collector-drill.json
-
-[Service]
-Type=oneshot
-WorkingDirectory=$source_dir
-ExecStart=/usr/bin/python3 -B -m watchdog backups drill --collector --job %E/ai-watchdog/collector-drill.json
-ExecStopPost=/usr/bin/python3 -B -m watchdog backup-result drill --collector-state-directory \${STATE_DIRECTORY}
-StateDirectory=ai-watchdog-collector-drill
-StateDirectoryMode=0700
-TimeoutStartSec=30min
-UMask=0077
-NoNewPrivileges=yes
-UNIT
+write_unit ai-watchdog-observe-collector-drill.service
 install -m 0600 "$source_dir/deploy/ai-watchdog-backup-drill.timer" \
     "$state_dir/ai-watchdog-observe-collector-drill.timer"
+write_unit ai-watchdog-observe-collector-verifier@.service
+install -m 0600 "$source_dir/deploy/ai-watchdog-backup-verifier@.timer" \
+    "$state_dir/ai-watchdog-observe-collector-verifier@.timer"
 systemctl --user link \
     "$state_dir/ai-watchdog-observe-vulnerability-refresh.service" \
     "$state_dir/ai-watchdog-observe-vulnerability-refresh.timer" \
@@ -210,7 +153,9 @@ systemctl --user link \
     "$state_dir/ai-watchdog-observe-collector-upload.service" \
     "$state_dir/ai-watchdog-observe-collector-upload.timer" \
     "$state_dir/ai-watchdog-observe-collector-drill.service" \
-    "$state_dir/ai-watchdog-observe-collector-drill.timer"
+    "$state_dir/ai-watchdog-observe-collector-drill.timer" \
+    "$state_dir/ai-watchdog-observe-collector-verifier@.service" \
+    "$state_dir/ai-watchdog-observe-collector-verifier@.timer"
 
 systemctl --user enable --now \
     "$state_dir/ai-watchdog-observe.service" \

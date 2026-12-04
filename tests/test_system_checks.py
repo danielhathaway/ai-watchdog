@@ -520,7 +520,7 @@ udp UNCONN 0 0 *:10001 *:* users:(("wsdd",pid=2,fd=8)) ino:51 sk:ba cgroup:/user
              patch.object(checks, "hardening") as hardening:
             checks.run(monitor)
         health.assert_called_once_with(monitor)
-        backup_health.assert_called_once_with(self.database, 500, 26, 170, 20)
+        backup_health.assert_called_once_with(self.database, 500, 26, 170, 20, desktop=False)
         feed_health.assert_called_once_with(self.database, ["Ubuntu:24.04:LTS", "kev"], 500)
         hardening.assert_not_called()
         with store.connect(self.database) as db:
@@ -534,7 +534,7 @@ udp UNCONN 0 0 *:10001 *:* users:(("wsdd",pid=2,fd=8)) ino:51 sk:ba cgroup:/user
         monitor = SimpleNamespace(database=self.database, observe_directory=None,
                                   settings=configuration(self.directory / "missing.json"))
         with patch.object(checks.time, "monotonic", return_value=10) as clock, \
-             patch.object(checks.backup_health, "refresh", side_effect=[OSError("unavailable"), None]) as refresh:
+             patch.object(checks.backup_health, "refresh", side_effect=[OSError("unavailable"), None, None]) as refresh:
             with self.assertLogs(level="ERROR") as logs:
                 next_check = checks.schedule_backup_health(monitor, 0)
             self.assertIn("Scheduled backup health check failed", logs.output[0])
@@ -546,8 +546,9 @@ udp UNCONN 0 0 *:10001 *:* users:(("wsdd",pid=2,fd=8)) ino:51 sk:ba cgroup:/user
             self.assertEqual(40, checks.schedule_backup_health(monitor, next_check))
             monitor.observe_directory = self.directory
             clock.return_value = 40
-            self.assertEqual(40, checks.schedule_backup_health(monitor, 40))
-            self.assertEqual(2, refresh.call_count)
+            self.assertEqual(55, checks.schedule_backup_health(monitor, 40))
+            self.assertEqual(3, refresh.call_count)
+            self.assertTrue(refresh.call_args.kwargs["desktop"])
 
     def test_feed_health_schedule_runs_in_observe_mode_and_uses_current_expected_feeds(self):
         monitor = SimpleNamespace(database=self.database, observe_directory=self.directory)

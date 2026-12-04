@@ -23,7 +23,8 @@ CREATE INDEX IF NOT EXISTS offhost_events ON events(id) WHERE severity IN ('high
 CREATE TABLE IF NOT EXISTS offhost_delivery (
     event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
     export_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
-    delivered INTEGER NOT NULL DEFAULT 0
+    delivered INTEGER NOT NULL DEFAULT 0,
+    acknowledged_at REAL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS offhost_export_id ON offhost_delivery(export_id);
 CREATE INDEX IF NOT EXISTS offhost_pending ON offhost_delivery(event_id) WHERE delivered=0;
@@ -78,6 +79,9 @@ def initialize(path):
     with connect(path) as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        if "acknowledged_at" not in {row["name"] for row in db.execute("PRAGMA table_info(offhost_delivery)")}:
+            db.execute("ALTER TABLE offhost_delivery ADD COLUMN acknowledged_at REAL")
 
 
 def property_get(db, key, default=None):

@@ -501,12 +501,13 @@ def save(database, group, now, rows, *, paths=None):
 
 
 def schedule_backup_health(monitor, next_check):
-    if monitor.observe_directory is not None or time.monotonic() < next_check:
+    if time.monotonic() < next_check:
         return next_check
     next_check = time.monotonic() + 15
     try:
         backup_health.refresh(monitor.database, time.time(), monitor.settings["backup_upload_max_hours"],
-                              monitor.settings["backup_drill_max_hours"], monitor.settings["backup_verifier_max_minutes"])
+                              monitor.settings["backup_drill_max_hours"], monitor.settings["backup_verifier_max_minutes"],
+                              desktop=monitor.observe_directory is not None)
     except (OSError, ValueError):
         logging.exception("Scheduled backup health check failed")
     return next_check

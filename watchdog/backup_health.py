@@ -62,7 +62,7 @@ def record(job, now, environment):
     write_json(STATE / f"{job}.json", result, mode=0o644)
 
 
-def refresh(database, now, upload_hours, drill_hours, verifier_minutes):
+def system_observations(now):
     observations = {}
     configs = {**JOBS, "verifier": VERIFIER_CONFIG["import"]}
     for job, config in configs.items():
@@ -79,7 +79,48 @@ def refresh(database, now, upload_hours, drill_hours, verifier_minutes):
             else:
                 times = {key: at for key, at in receipt(job).items() if at <= now}
             observations[job] = (min(now, info.st_mtime), times)
+    return observations
 
+
+def collector_observations(now):
+    from . import backup_verifier, collector_backup_job
+    from .backup_job import private_file
+
+    observations = {}
+    for job, filename in (("collector-upload", "collector-upload.json"),
+                          ("collector-drill", backup_verifier.COLLECTOR_CONFIG["import"])):
+        config = collector_backup_job.user_config(filename)
+        try:
+            with private_file(config) as stream:
+                configured_at = min(now, os.fstat(stream.fileno()).st_mtime)
+        except (OSError, ValueError):
+            continue
+        times = {}
+        try:
+            if job == "collector-upload":
+                receipt = collector_backup_job.remote_receipt(collector_backup_job.user_state("upload"), "upload")
+            else:
+                with private_file(config) as stream:
+                    options = backup_verifier.read_settings(stream)
+                report = collector_backup_job.read_remote_record(
+                    collector_backup_job.user_state("verifier-import"), "verifier",
+                )
+                receipt = {}
+                sent_at = report.get("sent_at")
+                if (report.get("scope") == "collector" and report.get("verifier") == options["verifier"]
+                        and timestamp(sent_at) and sent_at <= now):
+                    receipt = receipt_times(report)
+                    times.update(reported_at=sent_at, verifier=options["verifier"])
+            times.update({key: at for key, at in receipt.items() if at <= now})
+        except (OSError, ValueError, RecursionError):
+            # An unavailable receipt cannot satisfy the configured deadline.
+            pass
+        observations[job] = (configured_at, times)
+    return observations
+
+
+def refresh(database, now, upload_hours, drill_hours, verifier_minutes, *, desktop=False):
+    observations = collector_observations(now) if desktop else system_observations(now)
     with store.connect(database) as db:
         db.execute("BEGIN IMMEDIATE")
         previous = store.property_get(db, "backup_health", {})
@@ -91,17 +132,8 @@ def refresh(database, now, upload_hours, drill_hours, verifier_minutes):
             failure = times.get("failure_at", 0)
             state = "failed" if failure > success else "healthy" if success else "waiting"
             row = {"since": since, **times, "status": state}
-            if job == "upload":
-                deadline = max(since, success) + upload_hours * 3600
-                row["deadline"] = deadline
-                if now >= deadline:
-                    row["status"] = "overdue"
-                    if prior.get("status") != "overdue":
-                        store.event(db, now, "medium", "backup", "Scheduled backup upload missed",
-                                    "No verified encrypted upload completed within the configured interval.", "upload")
-                elif prior.get("status") == "overdue" and success > prior.get("success_at", 0):
-                    store.event(db, now, "info", "backup", "Scheduled backup uploads recovered",
-                                "A verified encrypted upload completed.", "upload")
+            if job in {"upload", "collector-upload"}:
+                review_upload(db, now, job, row, prior, success, upload_hours)
             else:
                 if job == "verifier":
                     review_reporting(db, now, row, prior, verifier_minutes)
@@ -111,6 +143,20 @@ def refresh(database, now, upload_hours, drill_hours, verifier_minutes):
             updated[job] = row
         if updated != previous:
             store.property_set(db, "backup_health", updated)
+
+
+def review_upload(db, now, job, row, prior, success, hours):
+    name = "Collector backup" if job == "collector-upload" else "Scheduled backup"
+    deadline = max(row["since"], success) + hours * 3600
+    row["deadline"] = deadline
+    if now >= deadline:
+        row["status"] = "overdue"
+        if prior.get("status") != "overdue":
+            store.event(db, now, "medium", "backup", name + " upload missed",
+                        "No verified encrypted upload completed within the configured interval.", job)
+    elif prior.get("status") == "overdue" and success > prior.get("success_at", 0):
+        store.event(db, now, "info", "backup", name + " uploads recovered",
+                    "A verified encrypted upload completed.", job)
 
 
 def review_reporting(db, now, row, prior, minutes):
@@ -130,16 +176,21 @@ def review_reporting(db, now, row, prior, minutes):
 
 
 def review_drill(db, now, job, row, prior, success, failure, hours):
-    name = "Verifier restore drill" if job == "verifier" else "Scheduled restore drill"
+    name = {"verifier": "Verifier restore drill", "collector-drill": "Collector restore drill"}.get(
+        job, "Scheduled restore drill",
+    )
     new_failure = failure > prior.get("failure_at", 0)
     open_failure = prior.get("failure_at", 0) > prior.get("success_at", 0)
     new_success = success > prior.get("success_at", 0)
     if new_failure and not open_failure:
-        detail = "The scheduled job did not complete its authenticated restore check. See the verifier's service journal."
+        detail = ("The isolated restore did not pass the collector history check."
+                  if job == "collector-drill"
+                  else "The scheduled job did not complete its authenticated restore check. See the verifier's service journal.")
         store.event(db, now, "medium", "backup", name + " failed", detail, job)
     if (new_failure or open_failure) and success > failure and new_success:
-        store.event(db, now, "info", "backup", name + " recovered",
-                    "The isolated restore passed its authenticated dashboard check.", job)
+        detail = ("The isolated restore passed the collector history check." if job == "collector-drill"
+                  else "The isolated restore passed its authenticated dashboard check.")
+        store.event(db, now, "info", "backup", name + " recovered", detail, job)
     deadline = (success or row["since"]) + hours * 3600
     row["deadline"] = deadline
     if now >= deadline:

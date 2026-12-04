@@ -24,6 +24,7 @@ BOOT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 SEVERITIES = {"high", "critical"}
 EVENT_FIELDS = {"kind": 100, "title": 256, "detail": 4096, "subject": 512}
 BATCH = 32
+REPLAY_LIMIT = 256
 MAX_BODY = 1024 * 1024
 REQUEST_TIMEOUT = 8
 ROUTE = "/v1/endpoints/"
@@ -151,10 +152,10 @@ def pending(db, destination, history):
             db.execute(
                 "INSERT INTO offhost_delivery(event_id,delivered) SELECT id,? FROM events "
                 "WHERE severity IN ('high','critical') "
-                "ON CONFLICT(event_id) DO UPDATE SET delivered=excluded.delivered", (EXCLUDED,),
+                "ON CONFLICT(event_id) DO UPDATE SET delivered=excluded.delivered, acknowledged_at=NULL", (EXCLUDED,),
             )
         elif history == "backfill":
-            db.execute("UPDATE offhost_delivery SET delivered=0")
+            db.execute("UPDATE offhost_delivery SET delivered=0, acknowledged_at=NULL")
         else:
             raise EnrollmentRequired('Set sender history to "new-only" or "backfill" before enrolling this destination')
         store.property_set(db, DESTINATION, destination)
@@ -239,6 +240,45 @@ def delivery_failure(error):
     return "Collector connection or delivery failed"
 
 
+def send_events(destination, key, ca, boot, events):
+    for event in events:
+        for field, limit in EVENT_FIELDS.items():
+            event[field] = event[field][:limit].encode("utf-8", "replace").decode("utf-8")
+    packet = {"version": VERSION, "sent_at": time.time_ns(), "boot_id": boot, "events": events}
+    transmit(*destination, key, ca, packet)
+
+
+def replay(directory, config, since, limit, after_id, *, include_undated=False):
+    if not 0 < since <= time.time():
+        raise ValueError("Replay cutoff must be a positive Unix timestamp at or before the current time")
+    if not 1 <= limit <= REPLAY_LIMIT or not 0 <= after_id < 2**63:
+        raise ValueError(f"Use a replay limit between 1 and {REPLAY_LIMIT} and a valid nonnegative event cursor")
+    database = monitor_database(directory)
+    with exclusive(directory, "offhost-send.lock"):
+        store.initialize(database)
+        destination, key_file, ca, _ = sender_settings(config)
+        with store.connect(database, read_only=True) as db:
+            db.execute("BEGIN")
+            if store.property_get(db, DESTINATION) != destination:
+                raise EnrollmentRequired("Replay requires the sender's existing enrolled collector destination")
+            selected = db.execute(
+                "SELECT d.event_id AS cursor,d.export_id AS id,e.at,e.severity,e.kind,e.title,e.detail,e.subject "
+                "FROM offhost_delivery d JOIN events e ON e.id=d.event_id "
+                "WHERE d.delivered=1 AND d.event_id>? AND e.severity IN ('high','critical') "
+                "AND (d.acknowledged_at>=? OR (? AND d.acknowledged_at IS NULL)) "
+                "ORDER BY d.event_id LIMIT ?", (after_id, since, include_undated, limit + 1),
+            ).fetchall()
+        next_after_id = selected[limit - 1]["cursor"] if len(selected) > limit else None
+        events = [dict(row) for row in selected[:limit]]
+        if events:
+            key = read_key(key_file)
+            for event in events:
+                del event["cursor"]
+            for start in range(0, len(events), BATCH):
+                send_events(destination, key, ca, None, events[start:start + BATCH])
+        return {"events": len(events), "next_after_id": next_after_id}
+
+
 def send(directory, runtime, settings, config):
     database = monitor_database(directory)
     with exclusive(directory, "offhost-send.lock"):
@@ -249,7 +289,6 @@ def send(directory, runtime, settings, config):
         failure = "Sender settings or credentials could not be loaded"
         try:
             destination, key_file, ca, history = sender_settings(config)
-            host, port, endpoint = destination
             key = read_key(key_file)
             failure = "Sender delivery state could not be updated"
             with store.connect(database) as db:
@@ -261,20 +300,17 @@ def send(directory, runtime, settings, config):
                 boot = None
             if boot is None and not events:
                 return {"heartbeat": False, "events": 0}
-            for event in events:
-                for field, limit in EVENT_FIELDS.items():
-                    event[field] = event[field][:limit].encode("utf-8", "replace").decode("utf-8")
-            packet = {"version": VERSION, "sent_at": time.time_ns(), "boot_id": boot, "events": events}
             try:
-                transmit(host, port, endpoint, key, ca, packet)
+                send_events(destination, key, ca, boot, events)
             except (OSError, ValueError, RecursionError) as error:
                 failure = delivery_failure(error)
                 raise
             with store.connect(database) as db:
-                db.executemany("UPDATE offhost_delivery SET delivered=1 WHERE export_id=?",
-                               ((event["id"],) for event in events))
+                acknowledged_at = time.time()
+                db.executemany("UPDATE offhost_delivery SET delivered=1, acknowledged_at=? WHERE export_id=?",
+                               ((acknowledged_at, event["id"]) for event in events))
                 store.property_set(db, SENDER_STATUS,
-                                   {**status, "last_success_at": time.time(), "last_failure_reason": None})
+                                   {**status, "last_success_at": acknowledged_at, "last_failure_reason": None})
         except (OSError, ValueError, RecursionError, sqlite3.Error) as error:
             if isinstance(error, EnrollmentRequired):
                 failure = str(error)

@@ -1,0 +1,18 @@
+[Unit]
+Description=Collect AI Watchdog off-host evidence as the desktop user
+ConditionPathExists=@STATE_DIR@/off-host-collector.json
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@SOURCE_DIR@
+ExecStart=/usr/bin/python3 -B -m watchdog off-host serve --directory ${STATE_DIRECTORY} --settings @STATE_DIR@/off-host-collector.json
+Restart=on-failure
+RestartSec=5s
+StateDirectory=ai-watchdog-collector
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

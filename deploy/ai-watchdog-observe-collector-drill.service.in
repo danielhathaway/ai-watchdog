@@ -1,0 +1,14 @@
+[Unit]
+Description=Run an isolated AI Watchdog collector restore drill
+ConditionPathExists=%E/ai-watchdog/collector-drill.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=@SOURCE_DIR@
+ExecStart=/usr/bin/python3 -B -m watchdog backups drill --collector --job %E/ai-watchdog/collector-drill.json
+ExecStopPost=/usr/bin/python3 -B -m watchdog backup-result drill --collector-state-directory ${STATE_DIRECTORY}
+StateDirectory=ai-watchdog-collector-drill
+StateDirectoryMode=0700
+TimeoutStartSec=30min
+UMask=0077
+NoNewPrivileges=yes

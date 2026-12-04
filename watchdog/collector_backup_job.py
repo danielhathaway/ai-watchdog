@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import sqlite3
@@ -17,6 +18,14 @@ JOB_ERRORS = (OSError, ValueError, sqlite3.Error)
 REMOTE_MAX_HOURS = {"upload": 26, "drill": 170}
 
 
+def user_config(name):
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ai-watchdog" / name
+
+
+def user_state(name):
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / f"ai-watchdog-collector-{name}"
+
+
 def status(root):
     backups.private_directory(root)
     try:
@@ -26,7 +35,7 @@ def status(root):
         return {"last_attempt_at": None, "last_success_at": None, "last_snapshot": None, "last_error": None}
 
 
-def remote_receipt(directory, job):
+def read_remote_record(directory, job):
     try:
         backups.private_directory(directory)
         with private_file(directory / f"{job}.json") as stream:
@@ -35,7 +44,11 @@ def remote_receipt(directory, job):
         return {}
     if not isinstance(result, dict):
         raise ValueError("Invalid scheduled collector backup result")
-    return backup_health.receipt_times(result)
+    return result
+
+
+def remote_receipt(directory, job):
+    return backup_health.receipt_times(read_remote_record(directory, job))
 
 
 def record_remote_result(directory, job, now, environment):
