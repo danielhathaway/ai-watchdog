@@ -118,7 +118,11 @@ jobs=(deploy/ai-watchdog-backup-{upload,drill,verifier@}.{service,timer})
 scheduled=(deploy/ai-watchdog-vulnerability-refresh.{service,timer}
            deploy/ai-watchdog-userspace.{service,timer} deploy/ai-watchdog-runtime-processes.service
            deploy/ai-watchdog-offhost-sender.{service,timer} deploy/ai-watchdog-collector.service)
-tar -C "$repo" --exclude=__pycache__ -czf "$work/source.tgz" "${sources[@]}" "${jobs[@]}" "${scheduled[@]}"
+(
+    cd -- "$repo"
+    tar --exclude=__pycache__ -czf "$work/source.tgz" "${sources[@]}" "${jobs[@]}" "${scheduled[@]}" \
+        deploy/ai-watchdog-observe-*.service.in
+)
 if [[ $mode == *-upgrade ]]; then
     # Last release before alert-review metadata was added.
     git -C "$repo" -c tar.umask=0022 archive --format=tar.gz ae1fe37ad4a4b3f85e5a95c5f32d091e02be624c "${sources[@]}" >"$work/legacy.tgz"
